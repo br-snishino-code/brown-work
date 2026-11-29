@@ -60,6 +60,10 @@ import {
   GRANT_IMPORT_COLUMNS, LEGACY_LEAVE_REASON, parseGrantSheet, matchGrants,
   grantSummary, planLeaveApply, leaveRequestRow,
 } from './leaveGrantImport';
+import {
+  parseDependentsTable, matchDependents, dependentsSummary, dependentsMissingStaff,
+  planDependentsApply, dependentsMonthLabel,
+} from './dependentsImport';
 import { parseBuildId, shouldPromptReload, buildTimeLabel } from './appVersion';
 import {
   commuteRowSubtotal, isSavableCommuteRow, commuteSavedTotal,
@@ -3336,6 +3340,63 @@ async function saveWithholdingDependents({ id, employeeId, year, month, dependen
     targetName
   );
   return { ok: true };
+}
+
+// 扶養親族等の数と課税区分を、ジョブカンの一覧表からまとめて登録します。
+//
+// 扶養親族等の数は (年, 月) で一意なので、同じ月の登録がすでにあれば上書きします。
+// 課税区分は employees の列なので、いまと違う方だけ書き換えます。
+// どちらもマスター管理者だけが書ける表です（83番・71a のRLS）。
+async function importWithholdingDependents(plan, actor = null) {
+  const rows = plan?.dependentRows || [];
+  const updates = plan?.taxTypeUpdates || [];
+  let savedDependents = 0;
+  let savedTaxTypes = 0;
+  const problems = [];
+
+  if (rows.length > 0) {
+    const payload = rows.map((r) => ({
+      employee_id: r.employeeId,
+      year: Number(r.year),
+      month: Number(r.month),
+      dependents: Number(r.dependents),
+      note: r.note || null,
+      created_by: actor?.id || null,
+    }));
+    // 同じ (スタッフ, 年, 月) があれば入れ替えます
+    const { error } = await supabase
+      .from('employee_withholding_dependents')
+      .upsert(payload, { onConflict: 'employee_id,year,month' });
+    if (error) {
+      console.error('扶養親族等の数の一括登録に失敗しました', error);
+      problems.push(`扶養親族等の数：${error.message || '登録できませんでした'}`);
+    } else {
+      savedDependents = payload.length;
+    }
+  }
+
+  for (const u of updates) {
+    const { error } = await supabase
+      .from('employees')
+      .update({ tax_table_type: u.taxTableType })
+      .eq('id', u.employeeId);
+    if (error) {
+      console.error('課税区分の変更に失敗しました', error);
+      problems.push(`課税区分：${error.message || '変更できませんでした'}`);
+    } else {
+      savedTaxTypes += 1;
+    }
+  }
+
+  if (savedDependents > 0 || savedTaxTypes > 0) {
+    await logAudit(
+      actor,
+      '扶養親族等の数を一括登録',
+      `${savedDependents}名分の扶養親族等の数と、${savedTaxTypes}名分の課税区分`,
+    );
+  }
+
+  return { ok: problems.length === 0, savedDependents, savedTaxTypes, problems };
 }
 
 async function deleteWithholdingDependents(row, actor = null, targetName = '') {
@@ -31037,6 +31098,7 @@ function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAd
           leaveGrants={data.leaveGrants}
           leaveRequests={data.leaveRequests}
           onLeaveGrantsChanged={onRefresh}
+          onRefresh={onRefresh}
           isDesktop={isDesktop}
         />
       )}
@@ -35109,7 +35171,7 @@ function MyNumberRetentionCard({ accounts, onListMyNumbers, onDeleteMyNumber, is
   );
 }
 
-function AccountManagement({ employeeAccounts, onAddAccount, onImportStaff, onChangeLoginEmail, onUpdateDates, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, groupLeaveSchedules, employeeAttendanceSchedules, onSaveEmployeeAttendance, resignationReasons = [], settings = {}, payrollItemOverrides = {}, initialProfileId = null, onConsumeInitialProfile, rowInfo = {}, rowActions = {}, session, leaveGrants = [], leaveRequests = [], onLeaveGrantsChanged, isDesktop }) {
+function AccountManagement({ employeeAccounts, onAddAccount, onImportStaff, onChangeLoginEmail, onUpdateDates, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, groupLeaveSchedules, employeeAttendanceSchedules, onSaveEmployeeAttendance, resignationReasons = [], settings = {}, payrollItemOverrides = {}, initialProfileId = null, onConsumeInitialProfile, rowInfo = {}, rowActions = {}, session, leaveGrants = [], leaveRequests = [], onLeaveGrantsChanged, onRefresh, isDesktop }) {
   const knownGroups = Array.from(new Set([...employeeAccounts.map((a) => a.mainGroup).filter(Boolean), ...Object.keys(groupLeaveSchedules || {})]));
   const [listGroupFilter, setListGroupFilter] = useState('all');
   const [listStaffTypeFilter, setListStaffTypeFilter] = useState('all');
@@ -35128,6 +35190,7 @@ function AccountManagement({ employeeAccounts, onAddAccount, onImportStaff, onCh
   const [showForm, setShowForm] = useState(false);
   const [profileModalAccount, setProfileModalAccount] = useState(null);
   const [csvModalOpen, setCsvModalOpen] = useState(false);
+  const [dependentsModalOpen, setDependentsModalOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [resetPasswordTarget, setResetPasswordTarget] = useState(null);
   const [loginEmailTarget, setLoginEmailTarget] = useState(null);
@@ -35312,6 +35375,11 @@ function AccountManagement({ employeeAccounts, onAddAccount, onImportStaff, onCh
         {isMasterAdmin && (
           <button onClick={() => setCsvModalOpen(true)} className="ml-auto flex items-center gap-1 text-[12px] font-bold text-slate-500 border border-slate-200 rounded-lg px-2.5 py-1.5">
             <Upload size={13} /> Excelで一括登録
+          </button>
+        )}
+        {isMasterAdmin && (
+          <button onClick={() => setDependentsModalOpen(true)} className="flex items-center gap-1 text-[12px] font-bold text-slate-500 border border-slate-200 rounded-lg px-2.5 py-1.5">
+            <Upload size={13} /> 扶養・課税区分を一括登録
           </button>
         )}
         {isMasterAdmin && (
@@ -35616,6 +35684,15 @@ function AccountManagement({ employeeAccounts, onAddAccount, onImportStaff, onCh
           isDesktop={isDesktop}
         />
       )}
+      {dependentsModalOpen && isMasterAdmin && (
+        <DependentsImportModal
+          onClose={() => setDependentsModalOpen(false)}
+          employeeAccounts={employeeAccounts}
+          actor={session}
+          onDone={onRefresh}
+          isDesktop={isDesktop}
+        />
+      )}
       {deleteTarget && (
         <DeleteAccountModal
           account={deleteTarget}
@@ -35803,6 +35880,205 @@ function DeleteAccountModal({ account, onClose, onConfirm }) {
           <button onClick={run} disabled={!canDelete || deleting} className="flex-1 py-2.5 rounded-lg bg-rose-600 disabled:bg-slate-200 text-white text-[13.5px] font-bold">
             {deleting ? '削除中…' : '完全に削除する'}
           </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+// ---- 扶養親族等の数と課税区分を一括登録（スタッフ一覧→「扶養・課税区分を一括登録」） ----
+//
+// 所得税の自動計算には扶養親族等の数が要ります。未登録の方は所得税が0円のままに
+// なるため、扶養がいない方も 0 で登録が必要です。在籍している全員が対象になるので、
+// 1人ずつ入れると手間が大きく、ジョブカンの一覧表から読み取れるようにしています。
+//
+// 使うファイルは、給与明細の取り込みと同じ「支給・控除等一覧表」です。
+// 出力項目に「税の扶養親族等の数」と「課税区分（甲・乙）」を加えて出してください。
+function DependentsImportModal({ onClose, employeeAccounts = [], actor = null, onDone, isDesktop }) {
+  const today = new Date();
+  const [year, setYear] = useState(today.getFullYear());
+  const [month, setMonth] = useState(today.getMonth() + 1);
+  const [rows, setRows] = useState([]);
+  const [readError, setReadError] = useState('');
+  const [fileName, setFileName] = useState('');
+  const [running, setRunning] = useState(false);
+  const [done, setDone] = useState(null);
+  const fileRef = useRef(null);
+
+  const summary = useMemo(() => dependentsSummary(rows), [rows]);
+  const plan = useMemo(() => planDependentsApply(rows, year, month), [rows, year, month]);
+
+  const readFile = async (file) => {
+    if (!file) return;
+    setFileName(file.name);
+    setDone(null);
+    try {
+      const text = await file.text();
+      const parsed = parseDependentsTable(parseCsv(text));
+      if (parsed.error) { setRows([]); setReadError(parsed.error); return; }
+      setReadError('');
+      setRows(matchDependents(parsed.rows, employeeAccounts.map((a) => ({
+        id: a.id, name: a.name, staffNumber: a.staffNumber || '', taxTableType: a.taxTableType || '',
+      }))));
+    } catch (e) {
+      console.error('扶養親族等の数の読み取りエラー:', e);
+      setRows([]);
+      setReadError('CSVを読み取れませんでした。ジョブカンから出したままのファイルをお選びください');
+    }
+  };
+
+  const run = async () => {
+    setRunning(true);
+    const res = await importWithholdingDependents(plan, actor);
+    setDone(res);
+    setRows([]);
+    setRunning(false);
+    if (res.savedDependents > 0 || res.savedTaxTypes > 0) onDone?.();
+  };
+
+  const years = [];
+  for (let y = today.getFullYear() - 1; y <= today.getFullYear() + 2; y++) years.push(y);
+
+  return createPortal(
+    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center z-40 p-0 sm:p-4">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl w-full sm:max-w-2xl max-h-[92vh] overflow-y-auto">
+        <div className="px-5 pt-5 pb-3 border-b border-slate-100 flex items-center justify-between sticky top-0 bg-white z-10">
+          <h3 className="font-bold text-[15px]">扶養親族等の数と課税区分を一括登録</h3>
+          <button onClick={onClose} className="text-slate-400 text-xl leading-none px-1">×</button>
+        </div>
+
+        <div className="px-5 py-4 space-y-3">
+          {done === null && (
+            <>
+              <div className="text-[11.5px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5">
+                <div className="font-bold text-slate-700">進め方</div>
+                <div>1. ジョブカンで「支給・控除等一覧表」を出します。出力項目に<span className="font-bold">「税の扶養親族等の数」と「課税区分（甲・乙）」</span>を加えてください</div>
+                <div>2. 下で「何年何月分から」を選びます</div>
+                <div>3. CSVを読み込み、内容を確かめてから登録します</div>
+                <div className="pt-1 text-slate-500">
+                  扶養親族等の数は、選んだ月から次の登録が出るまで使われます。
+                  1回入れれば、変更があるまで以降の月に引き継がれます。
+                </div>
+                <div className="text-slate-500">
+                  扶養がいない方も 0 で登録が必要です。未登録のままだと所得税が0円になります。
+                </div>
+              </div>
+
+              <div className="flex items-end gap-2 flex-wrap">
+                <label className="text-[11.5px] text-slate-500">
+                  <div className="mb-1 font-bold text-slate-600">いつの分から</div>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={year}
+                      onChange={(e) => setYear(Number(e.target.value))}
+                      className="border border-slate-200 rounded-lg px-2 py-1.5 text-[12.5px]"
+                    >
+                      {years.map((y) => <option key={y} value={y}>{y}年</option>)}
+                    </select>
+                    <select
+                      value={month}
+                      onChange={(e) => setMonth(Number(e.target.value))}
+                      className="border border-slate-200 rounded-lg px-2 py-1.5 text-[12.5px]"
+                    >
+                      {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => (
+                        <option key={m} value={m}>{m}月</option>
+                      ))}
+                    </select>
+                    <span className="text-slate-500">分から</span>
+                  </div>
+                </label>
+              </div>
+
+              <div>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(e) => { readFile(e.target.files?.[0]); e.target.value = ''; }}
+                  className="hidden"
+                />
+                <button
+                  onClick={() => fileRef.current?.click()}
+                  className="flex items-center gap-1.5 text-[12.5px] font-bold text-slate-600 border border-slate-200 rounded-lg px-3 py-2"
+                >
+                  <Upload size={14} /> CSVファイルを選ぶ
+                </button>
+                {fileName !== '' && (
+                  <div className="text-[11px] text-slate-400 mt-1.5">{fileName}</div>
+                )}
+              </div>
+
+              {readError !== '' && (
+                <div className="border border-rose-200 bg-rose-50 rounded-lg px-3 py-2.5 text-[12px] text-rose-700">
+                  {readError}
+                </div>
+              )}
+
+              {rows.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="border border-slate-200 rounded-lg px-3 py-2.5 text-[12px] text-slate-700 space-y-1">
+                    <div className="font-bold">
+                      {dependentsMonthLabel(year, month)}、{summary.ok}名分を登録します
+                    </div>
+                    <div className="text-slate-500">
+                      扶養がいる方 {summary.hasDependents}名／扶養0人の方 {summary.ok - summary.hasDependents}名
+                    </div>
+                    {summary.otsu > 0 && (
+                      <div className="text-slate-500">
+                        課税区分が乙欄の方 {summary.otsu}名（この方は所得税を自動計算しません）
+                      </div>
+                    )}
+                    {plan.taxTypeUpdates.length > 0 && (
+                      <div className="text-slate-500">
+                        課税区分を変える方 {plan.taxTypeUpdates.length}名（いまの登録と違うため）
+                      </div>
+                    )}
+                  </div>
+
+                  {summary.ng > 0 && (
+                    <div className="border border-amber-200 bg-amber-50 rounded-lg px-3 py-2.5 text-[11.5px] text-amber-800 space-y-1">
+                      <div className="font-bold">次の{summary.ng}名は登録しません</div>
+                      {dependentsMissingStaff(rows).slice(0, 10).map((t, i) => (
+                        <div key={i}>{t}</div>
+                      ))}
+                      {summary.ng > 10 && <div>ほか{summary.ng - 10}名</div>}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={run}
+                    disabled={running || summary.ok === 0}
+                    className="w-full bg-slate-900 disabled:bg-slate-300 text-white rounded-lg py-2.5 text-[13px] font-bold"
+                  >
+                    {running ? '登録中…' : `${summary.ok}名を登録する`}
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {done !== null && (
+            <div className="space-y-2.5">
+              <div className="border border-slate-200 rounded-lg px-3 py-2.5 text-[12px] text-slate-700 space-y-1">
+                <div className="font-bold">登録しました</div>
+                <div>扶養親族等の数：{done.savedDependents}名分（{dependentsMonthLabel(year, month)}）</div>
+                <div>課税区分：{done.savedTaxTypes}名分</div>
+              </div>
+              {done.problems.length > 0 && (
+                <div className="border border-rose-200 bg-rose-50 rounded-lg px-3 py-2.5 text-[11.5px] text-rose-700 space-y-1">
+                  <div className="font-bold">登録できなかったものがあります</div>
+                  {done.problems.map((p, i) => <div key={i}>{p}</div>)}
+                </div>
+              )}
+              <button
+                onClick={onClose}
+                className="w-full border border-slate-200 rounded-lg py-2.5 text-[13px] font-bold text-slate-600"
+              >
+                閉じる
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>,
