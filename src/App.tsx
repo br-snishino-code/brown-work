@@ -64,6 +64,10 @@ import {
   parseDependentsTable, matchDependents, dependentsSummary, dependentsMissingStaff,
   planDependentsApply, dependentsMonthLabel,
 } from './dependentsImport';
+import {
+  splitOvertime, longOvertimeLabel,
+  LONG_OVERTIME_THRESHOLD_MINUTES, LONG_OVERTIME_RATE_MINIMUM,
+} from './overtimeSplit';
 import { parseBuildId, shouldPromptReload, buildTimeLabel } from './appVersion';
 import {
   commuteRowSubtotal, isSavableCommuteRow, commuteSavedTotal,
@@ -17327,7 +17331,7 @@ function roundUnworkedMinutes(minutes) {
 //   overtime  … 残業手当
 //   allowance … 通勤手当
 // 渡されなかったときは、これまでどおり基本給と残業手当は切り上げ、通勤手当は四捨五入です。
-function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage = 0, dailyWageHoliday = 0, dailyStandardMinutes = null, weekdayDays = 0, holidayDays = 0, weekdayOvertimeMinutes = 0, holidayOvertimeMinutes = 0, weekdayNightMinutes = 0, holidayNightMinutes = 0, workedMinutes, overtimeMinutes, commuteAllowance = 0, attendanceDays = null, actualDays = 0, monthlyStandardHours = MONTHLY_STANDARD_HOURS, deemedOvertimeMinutes = 0, nightMinutes = 0, rounding = null, overtimeRate = OVERTIME_MULTIPLIER, nightRate = NIGHT_MULTIPLIER, premiumBaseAllowance = 0 }) {
+function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage = 0, dailyWageHoliday = 0, dailyStandardMinutes = null, weekdayDays = 0, holidayDays = 0, weekdayOvertimeMinutes = 0, holidayOvertimeMinutes = 0, weekdayNightMinutes = 0, holidayNightMinutes = 0, workedMinutes, overtimeMinutes, commuteAllowance = 0, attendanceDays = null, actualDays = 0, monthlyStandardHours = MONTHLY_STANDARD_HOURS, deemedOvertimeMinutes = 0, nightMinutes = 0, rounding = null, overtimeRate = OVERTIME_MULTIPLIER, nightRate = NIGHT_MULTIPLIER, longOvertimeRate = LONG_OVERTIME_RATE_MINIMUM, premiumBaseAllowance = 0 }) {
   const rBase = rounding?.base || 'ceil';
   const rOver = rounding?.overtime || 'ceil';
   const rAllow = rounding?.allowance || 'round';
@@ -17337,6 +17341,33 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
   // 月給制の方にだけ当てます（deemedOvertimeFor が時給制には0を返します）。
   const deemedMin = wageType === 'monthly' ? Math.max(0, Math.round(Number(deemedOvertimeMinutes) || 0)) : 0;
   const paidOvertimeMinutes = Math.max(0, overtimeMinutes - deemedMin);
+
+  // 月60時間を超えた時間外は、割増が5割以上になります（労働基準法37条1項ただし書き）。
+  // 60時間までの分と超えた分に分けて、それぞれの率で払います。
+  // みなし残業は60時間までの分から先に差し引きます（くわしくは overtimeSplit.ts）。
+  const otSplit = splitOvertime(overtimeMinutes, deemedMin);
+  const longRate = Math.max(Number(longOvertimeRate) || 0, overtimeRate);
+
+  // 残業手当を出します。
+  // 日給制で平日と土日祝の単価が分かれているときは、60時間を超えた分を
+  // 平日と土日祝に同じ割合で当てます（日ごとの内訳を持っていないため）。
+  const overtimeAmountWith = (hourlyWeekday, hourlyHoliday) => {
+    const wom = Math.max(0, Number(weekdayOvertimeMinutes) || 0);
+    const hom = Math.max(0, Number(holidayOvertimeMinutes) || 0);
+    if (wageType === 'daily' && wom + hom > 0) {
+      const total = wom + hom;
+      const longRatio = total > 0 ? otSplit.longMinutes / total : 0;
+      const pay = (min, hourly) =>
+        ((min * (1 - longRatio)) / 60) * hourly * overtimeRate
+        + ((min * longRatio) / 60) * hourly * longRate;
+      return roundYenBy(pay(wom, hourlyWeekday) + pay(hom, hourlyHoliday), rOver);
+    }
+    return roundYenBy(
+      (otSplit.normalMinutes / 60) * hourlyWeekday * overtimeRate
+      + (otSplit.longMinutes / 60) * hourlyWeekday * longRate,
+      rOver,
+    );
+  };
   let baseAmount = 0;
   let overtimeAmount = 0;
   let wageRate = 0;
@@ -17350,7 +17381,7 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
     wageRate = Number(hourlyWage) || 0;
     wageRateHourly = wageRate;
     baseAmount = roundYenBy((regularMinutes / 60) * wageRate, rBase);
-    overtimeAmount = roundYenBy((paidOvertimeMinutes / 60) * wageRate * overtimeRate, rOver);
+    overtimeAmount = overtimeAmountWith(wageRate, wageRate);
   } else if (wageType === 'daily') {
     // 日給制の基本給は「日額 × 出勤日数」です（御社に確認済み）。
     // 休んだ日はそもそも数えないため、欠勤控除は使いません。
@@ -17381,17 +17412,8 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
     holidayHourly = hours > 0 ? holidayRate / hours : 0;
 
     // みなし残業は日給制には当てないため（deemedOvertimeFor が0を返す）、
-    // paidOvertimeMinutes は残業時間そのものです。平日と土日祝に分けて払います。
-    const wom = Math.max(0, Number(weekdayOvertimeMinutes) || 0);
-    const hom = Math.max(0, Number(holidayOvertimeMinutes) || 0);
-    if (wom + hom > 0) {
-      overtimeAmount = roundYenBy(
-        (wom / 60) * weekdayHourly * overtimeRate + (hom / 60) * holidayHourly * overtimeRate,
-        rOver,
-      );
-    } else {
-      overtimeAmount = roundYenBy((paidOvertimeMinutes / 60) * weekdayHourly * overtimeRate, rOver);
-    }
+    // 残業時間そのものを平日と土日祝に分けて払います。
+    overtimeAmount = overtimeAmountWith(weekdayHourly, holidayHourly);
     // 画面に出す代表の割増基礎単価。実際の支払いは上のとおり日ごとの単価で出しています
     wageRateHourly = weekdayHourly;
   } else {
@@ -17409,7 +17431,7 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
     // 月平均所定労働時間は画面で設定できます（未設定なら MONTHLY_STANDARD_HOURS）
     const hours = Number(monthlyStandardHours) > 0 ? Number(monthlyStandardHours) : MONTHLY_STANDARD_HOURS;
     wageRateHourly = wageRate / hours;
-    overtimeAmount = roundYenBy((paidOvertimeMinutes / 60) * wageRateHourly * overtimeRate, rOver);
+    overtimeAmount = overtimeAmountWith(wageRateHourly, wageRateHourly);
   }
   // 割増基礎単価に入れる手当。労働基準法施行規則第19条にならい、月額の手当は
   // 月平均所定労働時間で割って1時間あたりに直してから、上の単価に足します。
@@ -17424,13 +17446,9 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
       // 日給制は平日・土日祝のどちらの単価にも同じだけ足します
       weekdayHourly += premiumAllowanceHourly;
       holidayHourly += premiumAllowanceHourly;
-      const wom2 = Math.max(0, Number(weekdayOvertimeMinutes) || 0);
-      const hom2 = Math.max(0, Number(holidayOvertimeMinutes) || 0);
-      overtimeAmount = (wom2 + hom2 > 0)
-        ? roundYenBy((wom2 / 60) * weekdayHourly * overtimeRate + (hom2 / 60) * holidayHourly * overtimeRate, rOver)
-        : roundYenBy((paidOvertimeMinutes / 60) * weekdayHourly * overtimeRate, rOver);
+      overtimeAmount = overtimeAmountWith(weekdayHourly, holidayHourly);
     } else {
-      overtimeAmount = roundYenBy((paidOvertimeMinutes / 60) * wageRateHourly * overtimeRate, rOver);
+      overtimeAmount = overtimeAmountWith(wageRateHourly, wageRateHourly);
     }
   }
 
@@ -17452,6 +17470,11 @@ function computePayrollPreview({ wageType, hourlyWage, monthlySalary, dailyWage 
     wageRate, wageRateHourly, regularMinutes, baseAmount, overtimeAmount, allowanceAmount,
     overtimeMinutes: Math.max(0, Math.round(Number(overtimeMinutes) || 0)),
     deemedOvertimeMinutes: deemedMin, paidOvertimeMinutes,
+    // 月60時間を超えた分の内訳（画面に根拠を出すために返します）
+    normalOvertimeMinutes: otSplit.normalMinutes,
+    longOvertimeMinutes: otSplit.longMinutes,
+    longOvertimeExceeded: otSplit.exceeded,
+    longOvertimeRate: longRate,
     nightMinutes: nightMin, nightAmount,
     // 日給制で1日の所定労働時間が分からないと、割増基礎単価が0になって
     // 残業手当・深夜手当が0円になります。画面で知らせるために返します。
@@ -20406,8 +20429,15 @@ async function savePayDate(values, actor = null) {
 const SETTING_PAYROLL_FORMULAS = 'payroll_formulas';
 
 // 法令の下限。これを下回ると賃金未払いになります。
-const PREMIUM_RATE_MINIMUMS = { overtime: 1.25, night: 0.25 };
-const PREMIUM_RATE_LABELS = { overtime: '時間外（残業）', night: '深夜' };
+// 法令で決まっている下限の割増率。これを下回る値は保存できません
+//   longOvertime … 1か月の時間外が60時間を超えた分（労基法37条1項ただし書き）。
+//                   中小企業への猶予は2023年3月31日で終わり、いまは全企業に当てはまります
+const PREMIUM_RATE_MINIMUMS = { overtime: 1.25, night: 0.25, longOvertime: 1.5 };
+const PREMIUM_RATE_LABELS = {
+  overtime: '時間外（残業）',
+  night: '深夜',
+  longOvertime: '時間外のうち月60時間を超えた分',
+};
 
 // 欠勤控除の1日あたり単価の出し方
 const ABSENCE_UNIT_MODES = {
@@ -20423,6 +20453,7 @@ const LATE_UNIT_MODES = {
 const PAYROLL_FORMULA_DEFAULTS = {
   overtimeRate: PREMIUM_RATE_MINIMUMS.overtime,
   nightRate: PREMIUM_RATE_MINIMUMS.night,
+  longOvertimeRate: PREMIUM_RATE_MINIMUMS.longOvertime,
   absenceUnit: 'prescribedDays',
   lateUnit: 'monthlyStandardHours',
   monthlyAvgDays: null,   // 月平均所定労働日数（absenceUnit が monthlyAvgDays のときに使う）
@@ -20447,6 +20478,7 @@ function parsePayrollFormulas(settings) {
   };
   out.overtimeRate = rate(raw.overtimeRate, PREMIUM_RATE_MINIMUMS.overtime);
   out.nightRate = rate(raw.nightRate, PREMIUM_RATE_MINIMUMS.night);
+  out.longOvertimeRate = rate(raw.longOvertimeRate, PREMIUM_RATE_MINIMUMS.longOvertime);
   if (ABSENCE_UNIT_MODES[raw.absenceUnit]) out.absenceUnit = raw.absenceUnit;
   if (LATE_UNIT_MODES[raw.lateUnit]) out.lateUnit = raw.lateUnit;
   const days = Number(raw.monthlyAvgDays);
@@ -20459,11 +20491,18 @@ async function savePayrollFormulas(values, actor = null) {
   const v = values || {};
   const over = Number(v.overtimeRate);
   const night = Number(v.nightRate);
+  const longOver = Number(v.longOvertimeRate);
   if (!Number.isFinite(over) || over < PREMIUM_RATE_MINIMUMS.overtime) {
     return { ok: false, message: `時間外の割増率は ${PREMIUM_RATE_MINIMUMS.overtime} 以上にしてください（労働基準法第37条）。` };
   }
   if (!Number.isFinite(night) || night < PREMIUM_RATE_MINIMUMS.night) {
     return { ok: false, message: `深夜の割増率は ${PREMIUM_RATE_MINIMUMS.night} 以上にしてください（労働基準法第37条）。` };
+  }
+  if (!Number.isFinite(longOver) || longOver < PREMIUM_RATE_MINIMUMS.longOvertime) {
+    return { ok: false, message: `月60時間を超えた時間外の割増率は ${PREMIUM_RATE_MINIMUMS.longOvertime} 以上にしてください（労働基準法第37条1項ただし書き）。` };
+  }
+  if (longOver < over) {
+    return { ok: false, message: '月60時間を超えた分の割増率は、60時間までの割増率より小さくできません。' };
   }
   if (v.absenceUnit === 'monthlyAvgDays') {
     const days = Number(v.monthlyAvgDays);
@@ -20474,6 +20513,7 @@ async function savePayrollFormulas(values, actor = null) {
   const slim = {
     overtimeRate: over,
     nightRate: night,
+    longOvertimeRate: longOver,
     absenceUnit: ABSENCE_UNIT_MODES[v.absenceUnit] ? v.absenceUnit : PAYROLL_FORMULA_DEFAULTS.absenceUnit,
     lateUnit: LATE_UNIT_MODES[v.lateUnit] ? v.lateUnit : PAYROLL_FORMULA_DEFAULTS.lateUnit,
     monthlyAvgDays: Number(v.monthlyAvgDays) > 0 ? Number(v.monthlyAvgDays) : null,
@@ -22028,7 +22068,7 @@ function PayrollFormulaSettings({ settings, actor, isMasterAdmin, onSaved }) {
       >
         <span className="text-[12px] font-bold text-slate-600">計算のきまり</span>
         <span className="text-[11px] text-slate-400">
-          時間外 {form.overtimeRate} ／ 深夜 {form.nightRate}
+          時間外 {form.overtimeRate}（60時間超 {form.longOvertimeRate}）／ 深夜 {form.nightRate}
         </span>
         {changed > 0 && <span className="text-[10.5px] font-bold text-amber-700">既定から{changed}か所変更</span>}
         <span className="ml-auto text-[11px] font-bold text-slate-500">{open ? '閉じる' : '開く'}</span>
@@ -22055,17 +22095,26 @@ function PayrollFormulaSettings({ settings, actor, isMasterAdmin, onSaved }) {
                 </thead>
                 <tbody>
                   {rateRow('overtime')}
+                  {rateRow('longOvertime')}
                   {rateRow('night')}
                 </tbody>
               </table>
             </div>
             <div className="text-[10.5px] text-slate-500 leading-relaxed">
-              残業手当 ＝ 割増基礎単価 × 残業時間 × <b className="font-mono">{form.overtimeRate}</b><br />
+              残業手当 ＝ 割増基礎単価 ×（60時間までの残業時間 × <b className="font-mono">{form.overtimeRate}</b>
+              ＋ 60時間を超えた残業時間 × <b className="font-mono">{form.longOvertimeRate}</b>）<br />
               深夜手当 ＝ 割増基礎単価 × 深夜時間 × <b className="font-mono">{form.nightRate}</b>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[10.5px] text-slate-600 leading-relaxed">
-              <b className="block">法定休日労働（1.35）と月60時間超の時間外（1.50）はまだ作っていません。</b>
-              法定休日の特定が済んでいないためです。必要になりましたらお知らせください。
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-[10.5px] text-slate-600 leading-relaxed space-y-1">
+              <div>
+                <b className="block">月60時間の数え方</b>
+                暦月（1日から末日まで）の時間外労働で数えます。法定休日の労働は別枠なので入れません。
+                みなし残業は60時間までの分から先に差し引きます。
+              </div>
+              <div>
+                <b className="block">法定休日労働（1.35）はまだ作っていません。</b>
+                「4週に4日」の月末の端数の扱いが決まっていないためです。
+              </div>
             </div>
           </div>
 
@@ -25164,6 +25213,41 @@ function DeemedOvertimeNote({ deemed, preview, employee }) {
       <div className="text-[10.5px] pt-0.5 opacity-80">
         みなし残業の時間数は「給与の設定 → みなし残業」で決めます。
         スタッフ詳細の「みなし残業時間」に値を入れると、その方だけその値になります。
+      </div>
+    </div>
+  );
+}
+
+// ---- 月60時間超の時間外の根拠（給与計算画面） ----
+// 割増率が変わった月は、必ずその内訳を見せます。
+// 60時間を超えていない月は何も出しません。
+function LongOvertimeNote({ preview }) {
+  if (!preview?.longOvertimeExceeded) return null;
+  // 「0時間40分」は読みにくいので、1時間に満たないときは「40分」と書きます。
+  // 「22:00」のような書き方は時刻に見えるため使いません。
+  const hm = (min) => {
+    const m = Math.max(0, Math.round(Number(min) || 0));
+    if (m < 60) return `${m}分`;
+    return `${Math.floor(m / 60)}時間${m % 60}分`;
+  };
+  return (
+    <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-[11.5px] text-amber-900 leading-relaxed">
+      <div className="font-bold">
+        {longOvertimeLabel({
+          exceeded: true,
+          longMinutes: preview.longOvertimeMinutes,
+          normalMinutes: preview.normalOvertimeMinutes,
+          usedDeemedMinutes: 0,
+        })}
+      </div>
+      今月の残業 {hm(preview.overtimeMinutes ?? 0)} のうち、
+      60時間を超えた <b>{hm(preview.longOvertimeMinutes)}</b> は割増率{' '}
+      <b className="font-mono">{preview.longOvertimeRate}</b> で、
+      60時間までの <b>{hm(preview.normalOvertimeMinutes)}</b> は{' '}
+      <b className="font-mono">{preview.overtimeRate}</b> で出しています。
+      <div className="text-[10.5px] pt-0.5 opacity-80">
+        1か月の時間外が60時間を超えた分は、割増が5割以上と決まっています（労働基準法37条1項ただし書き）。
+        御社の36協定は特別条項でも1か月60時間ですので、協定の方もあわせてご確認ください。
       </div>
     </div>
   );
@@ -29592,6 +29676,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
     rounding: payrollRoundingSet(settings),
     overtimeRate: formulas.overtimeRate,
     nightRate: formulas.nightRate,
+    longOvertimeRate: formulas.longOvertimeRate,
     premiumBaseAllowance: premiumBase.total,
   }) : null;
 
@@ -30167,6 +30252,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
           </div>
         )}
         <DeemedOvertimeNote deemed={deemed} preview={preview} employee={employee} />
+        <LongOvertimeNote preview={preview} />
         <div className="grid grid-cols-3 gap-3">
           <Field label="欠勤日数">
             <input type="number" step="0.5" value={absentDays} onChange={(e) => setAbsentDays(e.target.value)} className="w-full border border-slate-200 rounded-lg px-3 py-2 font-mono text-[13px] bg-white" />
