@@ -8,6 +8,12 @@ import {
   encodeLocationReason, isLocationReasonReady,
   locationReasonLabel, locationReasonShort, locationReasonNotice,
 } from './locationReason';
+// 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
+// 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
+import {
+  parseAlertSettings, splitEmails,
+  DEFAULT_ALERT_TIME, DEFAULT_GRACE_MINUTES,
+} from '../supabase/functions/attendance-alert/logic';
 import {
   OFFICE_INFO_DEFAULTS, OFFICE_FIELD_LABELS, OFFICE_REQUIRED_NENKIN, OFFICE_REQUIRED_HW,
   missingOfficeFields, makeSjisCodec, checkFields, PREF_CODES, toHalfKana,
@@ -1476,6 +1482,9 @@ const EMPTY_DATA = { accounts: [], records: {}, corrections: [], notifications: 
 
 // 管理者宛の通知メールの送信先（app_settings の key）
 const SETTING_ADMIN_NOTIFY_EMAIL = 'admin_notify_email';
+// 毎朝の出勤打刻漏れのお知らせ（103番）。JSONで入れます。
+// 送り先は admin_notify_email とは別にします（朝の連絡だけ別の人に送れるように）。
+const SETTING_ATTENDANCE_ALERT = 'attendance_alert';
 
 // ---- 確定シフトの月表（スタッフ）----
 // スプレッドシートから取り込んだ、決まったシフトを1か月分並べる
@@ -4565,6 +4574,40 @@ function AttendanceApp() {
     return true;
   };
 
+  // 毎朝の出勤打刻漏れのお知らせの設定を保存する（マスター管理者のみ）
+  const saveAttendanceAlert = async (conf) => {
+    const body = {
+      enabled: conf.enabled === true,
+      time: conf.time,
+      graceMinutes: Number(conf.graceMinutes),
+      emails: String(conf.emails || '').trim(),
+    };
+    const { error } = await supabase.from('app_settings').upsert(
+      {
+        key: SETTING_ATTENDANCE_ALERT,
+        value: JSON.stringify(body),
+        updated_by: session.id,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'key' }
+    );
+    if (error) {
+      console.error('朝のお知らせの設定の保存に失敗しました', error);
+      show('朝のお知らせの設定の保存に失敗しました', 'warn');
+      return false;
+    }
+    await logAudit(
+      session,
+      '打刻漏れの朝のお知らせを変更',
+      body.enabled
+        ? `${body.time}に送信・始業から${body.graceMinutes}分・宛先${splitEmails(body.emails).length}件`
+        : '使わない',
+    );
+    await refreshData();
+    show('朝のお知らせの設定を保存しました', 'success');
+    return true;
+  };
+
   // 初回ログイン時に、ご本人がご自身のマイナンバーを登録する。
   // 本人による登録のみ許可（他人の番号は登録できない）。
   // 登録後の閲覧はマスター管理者のみ。
@@ -6967,6 +7010,7 @@ function AttendanceApp() {
             onUpdateDates={updateEmployeeDates}
             onUpdateAdminAccess={updateAdminAccess}
             onSaveAdminNotifyEmail={saveAdminNotifyEmail}
+            onSaveAttendanceAlert={saveAttendanceAlert}
             onSaveGroupFormats={saveGroupFormats}
             onSaveZtvRates={saveZtvRates}
             onSavePerfDeadline={savePerfDeadlineDay}
@@ -15891,6 +15935,9 @@ const HELP_ADMIN = [
       { q: '出勤予定なのに打刻がない日を知るには', a: 'ダッシュボードのお知らせ一覧と、「勤怠」→「シフト」の確定シフトのカードに出ます。確定シフトで出勤になっている日のうち、出勤打刻がないものを拾っています。シフトが休みの日の打刻漏れは含みません。' },
       { q: '確定シフトはどう取り込みますか', a: 'スプレッドシートで組んだシフト表から取り込みます。シフト表を開いて「Brown Work」→「確定シフトを送る」を押すと、Brown Work に反映されます。確定シフトは自動では送りません（組みかけの内容がスタッフに見えてしまうのを避けるためです）。送るタイミングはこの操作で決めてください。なお、スタッフから集める「シフト希望」のほうは自動で取り込む設定ができます（シフト表の「Brown Work」→「自動取り込みの間隔を選ぶ」）。取り込んだ内容は「勤怠」→「シフト」の一番上で確認できます。氏名が一致しなかった方は、シフト表で「確定シフトを送る」を押したときのダイアログに出ます。' },
       { q: 'シフト外の出勤とは', a: 'スタッフが提出したシフトで「休み」「有給」になっている日に出勤した記録です。打刻は止めずに、確認画面を出したうえで記録に印を付けています。ダッシュボードと勤怠一覧の上部に直近30日分が出るほか、打刻された時点でお知らせも届きます。応援や代打での出勤はこれにあたるため、理由を見てご判断ください。' },
+      { q: '毎朝の打刻漏れのお知らせを使うには', a: '「スタッフ管理」→「管理者権限」を開き、「打刻漏れの朝のお知らせ」で設定します。①「この仕組みを使う」にチェックを入れます。②送る時刻を選びます。③始業から何分すぎたら知らせるかを選びます。④送り先のメールアドレスを入れます（複数ならカンマ区切り）。⑤「保存する」を押します。保存すると「毎朝◯◯ごろ、◯件の宛先に送ります」と出れば成功です。送り先は、個人情報の変更や年末調整のお知らせ（上の「通知メールの送信先」）とは別に設定できます。' },
+      { q: '朝のお知らせは誰が対象になりますか', a: '確定シフトが「出勤」の日で、出勤打刻がまだの方です。シフトが「休み」「有給」の日と、退職された方は含みません。始業時刻から設定した分数（既定は15分）をすぎている方だけを挙げるので、まだ始業前の方は入りません。始業時刻は、スタッフごとに登録されている規定勤怠時間から取っています。確定シフトには時刻が入っていないためです。早番・遅番など複数のパターンを登録している方は、いちばん小さい番号のパターンの時刻で判定されます。' },
+      { q: '朝のお知らせが届きません', a: '次の順にご確認ください。①「スタッフ管理」→「管理者権限」の「打刻漏れの朝のお知らせ」で、「この仕組みを使う」にチェックが入っているか。②送り先のメールアドレスが入っているか。③その日に出勤予定の方が全員打刻していれば、送られません（送る内容がないため）。④迷惑メールに入っていないか。それでも届かない場合は、定時実行の設定（Supabaseの104番のSQL）が済んでいない可能性があります。' },
       { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。なお、位置情報が取れなかった打刻では、本人が理由を選ばないと打刻が完了しません。その理由はお知らせとして届き、勤怠一覧でも確認できます。' },
       { q: '打刻した場所を確認するには', a: '「勤怠」→「勤怠一覧」で、出勤・退勤の時刻の下に小さな青いしるしが出ます。押すとGoogleマップが別のタブで開き、その打刻がどこで行われたかを見られます。月間ページでも同じように出ます。位置情報が記録されていない打刻は、本人が選んだ理由があれば琥珀色のしるしになり、しるしに触れると理由が出ます。理由の記録がない古い打刻は灰色のしるしです。幅の狭い画面では、しるしの代わりに理由（「電波が届かない」など）が文字で出ます。' },
       { q: '位置情報が取れなかった打刻の理由はどこで分かりますか', a: '3つの場所で分かります。①打刻された時点でお知らせが届きます（件名は「【位置情報なしの打刻】◯◯ - 出勤」のような形です）。②「勤怠」→「勤怠一覧」で、その打刻の琥珀色のしるしに触れると理由が出ます。③幅の狭い画面の勤怠一覧では、「打刻場所」の欄に理由が文字で出ます。理由は本人が選んだもので、あとから本人が書き換えることはできません。管理者は勤怠一覧から直せます。' },
@@ -30873,7 +30920,7 @@ function AdminTopNav({ tab, setTab, attendanceCount = 0, correctionCount, leaveC
   );
 }
 
-function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAdminTab = null, onConsumeRequestedAdminTab, onDecide, onDecideLeave, onDecideCommute, onNotifyEmployee, onSaveShiftPeriod, onAddAccount, onImportStaff, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, onUpdateDates, onUpdateAdminAccess, onSaveAdminNotifyEmail, onSaveGroupFormats, onSaveZtvRates, onSavePerfDeadline, onSaveShiftAlias, onDeleteShiftAlias, onAnnounceShift, onChangeLoginEmail, onDecideMonthlyConfirm, onCancelMonthlyConfirm, onSaveGroupLeave, onSaveEmployeeAttendance, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, onRefresh, isDesktop }) {
+function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAdminTab = null, onConsumeRequestedAdminTab, onDecide, onDecideLeave, onDecideCommute, onNotifyEmployee, onSaveShiftPeriod, onAddAccount, onImportStaff, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, onUpdateDates, onUpdateAdminAccess, onSaveAdminNotifyEmail, onSaveAttendanceAlert, onSaveGroupFormats, onSaveZtvRates, onSavePerfDeadline, onSaveShiftAlias, onDeleteShiftAlias, onAnnounceShift, onChangeLoginEmail, onDecideMonthlyConfirm, onCancelMonthlyConfirm, onSaveGroupLeave, onSaveEmployeeAttendance, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, onRefresh, isDesktop }) {
   const [tab, setTab] = useState('dashboard'); // dashboard | attendance | requests | leave | performance | accounts
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -31388,6 +31435,10 @@ function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAd
           value={data.settings?.[SETTING_ADMIN_NOTIFY_EMAIL] || ''}
           current={resolveAdminNotifyAddresses(data)}
           onSave={onSaveAdminNotifyEmail}
+        />
+        <AttendanceAlertCard
+          value={data.settings?.[SETTING_ATTENDANCE_ALERT] || ''}
+          onSave={onSaveAttendanceAlert}
         />
         <AdminPermissionsTab
           adminAccounts={adminAccounts}
@@ -34817,6 +34868,151 @@ function AdminNotifyEmailCard({ value, current = [], onSave }) {
           ) : (
             '現在、送信先が決まっていません。上の欄にアドレスを入力して保存してください。'
           )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 毎朝、出勤打刻がまだの方をまとめてメールで知らせる設定（103番・104番）。
+//
+// 送り先を上の「通知メールの送信先」とは別にしているのは、
+// 朝の連絡だけ現場の責任者に送りたい、といった使い分けができるようにするためです。
+function AttendanceAlertCard({ value, onSave }) {
+  const conf = parseAlertSettings(value);
+  // 入力欄は、保存されている文字をそのまま出したいので、生のJSONからも読みます
+  const rawEmails = (() => {
+    try {
+      const v = JSON.parse(value || '{}');
+      if (typeof v?.emails === 'string') return v.emails;
+      if (Array.isArray(v?.emails)) return v.emails.join(', ');
+    } catch (_) { /* 壊れていれば空から始めます */ }
+    return '';
+  })();
+
+  const [enabled, setEnabled] = useState(conf.enabled);
+  const [time, setTime] = useState(conf.time);
+  const [grace, setGrace] = useState(conf.graceMinutes);
+  const [emails, setEmails] = useState(rawEmails);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    const c = parseAlertSettings(value);
+    setEnabled(c.enabled);
+    setTime(c.time);
+    setGrace(c.graceMinutes);
+    setEmails(rawEmails);
+    // value が変わったときだけ入れ直します
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value]);
+
+  const list = splitEmails(emails);
+  const typed = emails.split(/[,、;；\s]+/).map((v) => v.trim()).filter(Boolean);
+  const invalid = typed.filter((v) => !v.includes('@'));
+  const timeOk = /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
+  // 「使う」のに送り先が無いと、メールが届かないまま気づけません
+  const noTarget = enabled && list.length === 0;
+
+  const save = async () => {
+    setSaving(true);
+    await onSave({ enabled, time, graceMinutes: grace, emails });
+    setSaving(false);
+  };
+
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="px-5 py-3.5 border-b border-slate-100 flex items-center gap-2">
+        <Clock size={15} className="text-slate-400" />
+        <h2 className="font-bold text-[13.5px]">打刻漏れの朝のお知らせ</h2>
+      </div>
+      <div className="px-5 py-4 space-y-3.5">
+        <div className="text-[11.5px] text-slate-500">
+          毎朝1回、確定シフトが「出勤」なのに出勤打刻がない方をまとめてメールでお知らせします。
+          送り先は、上の「通知メールの送信先」とは別に設定できます。
+        </div>
+
+        <label className="flex items-center gap-2.5 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={enabled}
+            onChange={(e) => setEnabled(e.target.checked)}
+            className="w-4 h-4 accent-slate-950"
+          />
+          <span className="text-[13px] font-bold text-slate-700">この仕組みを使う</span>
+        </label>
+
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="送る時刻">
+            <input
+              type="time"
+              value={time}
+              onChange={(e) => setTime(e.target.value)}
+              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-[13.5px]"
+            />
+          </Field>
+          <Field label="始業から何分すぎたら">
+            <select
+              value={grace}
+              onChange={(e) => setGrace(Number(e.target.value))}
+              className="w-full border border-slate-200 rounded-lg px-3 py-2 text-[13.5px]"
+            >
+              <option value={0}>0分（始業ちょうど）</option>
+              <option value={15}>15分</option>
+              <option value={30}>30分</option>
+              <option value={60}>60分</option>
+            </select>
+          </Field>
+        </div>
+
+        <Field label="送り先のメールアドレス（カンマ区切り）">
+          <input
+            value={emails}
+            onChange={(e) => setEmails(e.target.value)}
+            placeholder="例）br-s.nishino@brownkyoto.com"
+            className="w-full border border-slate-200 rounded-lg px-3 py-2 text-[13.5px]"
+          />
+        </Field>
+
+        {invalid.length > 0 && (
+          <div className="text-[11.5px] text-rose-600">
+            メールアドレスの形式ではない指定があります：{invalid.join('、')}
+          </div>
+        )}
+        {!timeOk && (
+          <div className="text-[11.5px] text-rose-600">送る時刻を入力してください。</div>
+        )}
+        {noTarget && invalid.length === 0 && (
+          <div className="text-[11.5px] text-amber-700">
+            送り先が空のままだと、メールは届きません（画面のベルのお知らせには残ります）。
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={save}
+            disabled={saving || invalid.length > 0 || !timeOk}
+            className="py-2 px-4 rounded-lg bg-slate-950 disabled:bg-slate-200 text-white text-[13px] font-bold"
+          >
+            {saving ? '保存中…' : '保存する'}
+          </button>
+          {enabled && list.length > 0 && timeOk && (
+            <span className="text-[11.5px] text-slate-400">
+              毎朝{time}ごろ、{list.length}件の宛先に送ります
+            </span>
+          )}
+          {!enabled && <span className="text-[11.5px] text-slate-400">いまは送りません</span>}
+        </div>
+
+        <div className="rounded-lg bg-slate-50 px-3 py-2.5 text-[11px] text-slate-500 space-y-1">
+          <div className="font-bold text-slate-600">知っておいていただきたいこと</div>
+          <div>
+            ・取り込んでいる確定シフトには時刻が入っていないため、
+            スタッフごとに登録されている規定勤怠時間の始業時刻で判定します。
+            早番・遅番など複数のパターンがある方は、いちばん小さい番号の時刻で判定されます。
+          </div>
+          <div>・指定した時刻ちょうどではなく、その後15分以内に届きます。</div>
+          <div>・同じ日に二度は送りません。</div>
+          <div>・シフトが「休み」「有給」の日と、退職された方は対象外です。</div>
         </div>
       </div>
     </div>
