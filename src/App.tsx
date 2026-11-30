@@ -4,6 +4,11 @@ import * as XLSX from 'xlsx';
 import { Clock, MapPin, CheckCircle2, XCircle, AlertTriangle, LogIn, LogOut, FileEdit, Users, Bell, Calendar, Mail, LogOut as LogoutIcon, UserPlus, Lock, User, Monitor, Smartphone, Palmtree, Plus, Pencil, CalendarDays, ListChecks, ClipboardList, MessageSquare, Coffee, BarChart3, Home, Download, ChevronRight, LayoutGrid, Wallet, Briefcase, UserCog, Construction, Megaphone, Paperclip, Upload, FileText, Pin, Trash2, Key, ShieldCheck, ShieldAlert, HelpCircle, ChevronDown, ChevronLeft, Settings, RefreshCw, Archive, X } from 'lucide-react';
 import { supabase, CLOUD_ENABLED, INITIAL_URL, usernameToEmail } from './supabaseClient';
 import {
+  LOCATION_REASON_OPTIONS, LOCATION_REASON_MAX_TEXT,
+  encodeLocationReason, isLocationReasonReady,
+  locationReasonLabel, locationReasonShort, locationReasonNotice,
+} from './locationReason';
+import {
   OFFICE_INFO_DEFAULTS, OFFICE_FIELD_LABELS, OFFICE_REQUIRED_NENKIN, OFFICE_REQUIRED_HW,
   missingOfficeFields, makeSjisCodec, checkFields, PREF_CODES, toHalfKana,
   buildNenkinShutokuFields, buildNenkinSoshitsuFields, buildHwShutokuFields, buildHwSoshitsuFields,
@@ -1983,6 +1988,9 @@ const rowToRecord = (row) => ({
   breakMinutesOverride: row.break_minutes_override,
   clockInLocation: row.clock_in_location,
   clockOutLocation: row.clock_out_location,
+  // 位置情報が取れなかったときに本人が選んだ理由（102番で追加）
+  clockInLocationReason: row.clock_in_location_reason || null,
+  clockOutLocationReason: row.clock_out_location_reason || null,
   scheduledStart: row.scheduled_start || SCHEDULED_START,
   scheduledEnd: row.scheduled_end || SCHEDULED_END,
   // 規定時刻が実際に記録されているかどうか。上の2つは既定値で埋めてしまうため、
@@ -3603,6 +3611,10 @@ function AttendanceApp() {
   const isOnboarding = !!session && (session.mustChangePassword === true || session.profileSetupCompleted === false);
   const now = useNow(!!session && !isOnboarding && !passwordRecoveryMode);
   const geo = useGeolocation();
+  // 打刻のときに位置情報が取れなかったら、理由を選んでもらいます（102番）。
+  //   { kind: 'in' | 'out', confirm: 打刻の内容 }
+  // 理由を選ぶと、同じ打刻の処理をもう一度呼び直します。
+  const [locationReasonAsk, setLocationReasonAsk] = useState(null);
   const { toast, show } = useToast();
 
   // 上部メニューの高さをCSS変数にしておき、全画面表示の詳細ページがメニューを隠さないようにする
@@ -4590,8 +4602,17 @@ function AttendanceApp() {
     && requiresRequest('commute', session, data.settings);
 
   const handleClockIn = async (confirm = {}) => {
-    const loc = await geo.capture();
-    const actualNow = new Date();
+    // 理由を選んで戻ってきたときは、位置情報の取り直しをしません。
+    // もう一度8秒待たせたうえで、また失敗するだけなので。
+    const loc = confirm.locationReason ? null : await geo.capture();
+    const actualNow = confirm.pressedAt ? new Date(confirm.pressedAt) : new Date();
+    if (!loc && !confirm.locationReason) {
+      // 位置情報が取れなかったので理由を聞きます。
+      // このときの時刻を控えておき、理由を書いている時間のぶん
+      // 打刻が遅れないようにします。
+      setLocationReasonAsk({ kind: 'in', confirm: { ...confirm, pressedAt: actualNow.toISOString() } });
+      return;
+    }
     const clockInDate = confirm.clockInTime || actualNow;
     const { error } = await supabase.from('attendance_records').upsert(
       {
@@ -4608,6 +4629,7 @@ function AttendanceApp() {
         scheduled_start: scheduledStartForClockIn,
         scheduled_end: scheduledEndForClockIn,
         clock_in_location: loc,
+        clock_in_location_reason: loc ? null : (confirm.locationReason || null),
         clock_out_location: null,
         off_shift: confirm.offShift ? true : null,
         off_shift_note: confirm.offShift ? (confirm.offShiftNote || '') : null,
@@ -4635,18 +4657,32 @@ function AttendanceApp() {
         today
       );
     }
+    if (!loc && confirm.locationReason) {
+      await notifyAdmin(
+        `【位置情報なしの打刻】${session.name} - 出勤`,
+        `${locationReasonNotice(session.name, '出勤', confirm.locationReason)}\n`
+          + `日付：${formatAdminDate(today).label}\n`
+          + '「勤怠」→「勤怠一覧」で、出勤時刻の下にある琥珀色のしるしに触れると、本人が選んだ理由が出ます。',
+        today
+      );
+    }
     show(
       needsApproval
         ? '出勤を記録しました（管理者の承認待ちです）'
-        : (loc ? '出勤を記録しました（位置情報を取得）' : '出勤を記録しました（位置情報の取得に失敗）'),
+        : (loc ? '出勤を記録しました（位置情報を取得）' : '出勤を記録しました（位置情報なし・理由を記録しました）'),
       needsApproval ? 'warn' : (loc ? 'success' : 'warn')
     );
   };
 
   const handleClockOut = async (confirm = {}) => {
-    const loc = await geo.capture();
+    // 出勤と同じ考え方です（理由を選んで戻ってきたら取り直さない）
+    const loc = confirm.locationReason ? null : await geo.capture();
     const existing = employeeRecords[today] || { breakPeriods: [] };
-    const actualNow = new Date();
+    const actualNow = confirm.pressedAt ? new Date(confirm.pressedAt) : new Date();
+    if (!loc && !confirm.locationReason) {
+      setLocationReasonAsk({ kind: 'out', confirm: { ...confirm, pressedAt: actualNow.toISOString() } });
+      return;
+    }
     const clockOutDate = confirm.clockOutTime || actualNow;
     const nowIso = actualNow.toISOString();
     let breakPeriods = existing.breakPeriods || [];
@@ -4665,6 +4701,7 @@ function AttendanceApp() {
         clock_out_note: confirm.note || null,
         clock_out_approval: CLOCK_OUT_NEEDS_APPROVAL_STATUSES.includes(confirm.status) ? 'pending' : null,
         clock_out_location: loc,
+        clock_out_location_reason: loc ? null : (confirm.locationReason || null),
       },
       { onConflict: 'employee_id,date' }
     );
@@ -4682,8 +4719,19 @@ function AttendanceApp() {
         today
       );
     }
+    if (!loc && confirm.locationReason) {
+      await notifyAdmin(
+        `【位置情報なしの打刻】${session.name} - 退勤`,
+        `${locationReasonNotice(session.name, '退勤', confirm.locationReason)}\n`
+          + `日付：${formatAdminDate(today).label}\n`
+          + '「勤怠」→「勤怠一覧」で、退勤時刻の下にある琥珀色のしるしに触れると、本人が選んだ理由が出ます。',
+        today
+      );
+    }
     show(
-      needsApproval ? '退勤を記録しました（管理者の承認待ちです）' : (loc ? '退勤を記録しました（位置情報を取得）' : '退勤を記録しました（位置情報の取得に失敗）'),
+      needsApproval
+        ? '退勤を記録しました（管理者の承認待ちです）'
+        : (loc ? '退勤を記録しました（位置情報を取得）' : '退勤を記録しました（位置情報なし・理由を記録しました）'),
       needsApproval ? 'warn' : (loc ? 'success' : 'warn')
     );
   };
@@ -4849,6 +4897,10 @@ function AttendanceApp() {
         scheduled_end: patch.scheduledEnd || existing?.scheduledEnd || SCHEDULED_END,
         clock_in_location: clockInCleared ? null : (existing?.clockInLocation || null),
         clock_out_location: clockOutCleared ? null : (existing?.clockOutLocation || null),
+        // 位置情報が取れなかったときの理由も、時刻と同じように引き継ぎます。
+        // ここで書かないと、まとめて更新したときに理由が消えてしまいます。
+        clock_in_location_reason: clockInCleared ? null : (existing?.clockInLocationReason || null),
+        clock_out_location_reason: clockOutCleared ? null : (existing?.clockOutLocationReason || null),
         clock_in_actual: clockInCleared ? null : (existing?.clockInActual || null),
         clock_in_status: clockInCleared ? null : (existing?.clockInStatus || null),
         clock_in_note: clockInCleared ? null : (existing?.clockInNote || null),
@@ -6952,8 +7004,115 @@ function AttendanceApp() {
           onSubmit={submitLeaveRequest}
         />
       )}
+      {locationReasonAsk && (
+        <LocationReasonModal
+          kind={locationReasonAsk.kind}
+          onClose={() => setLocationReasonAsk(null)}
+          onConfirm={async (reason) => {
+            const ask = locationReasonAsk;
+            setLocationReasonAsk(null);
+            const next = { ...ask.confirm, locationReason: reason };
+            if (ask.kind === 'in') await handleClockIn(next);
+            else await handleClockOut(next);
+          }}
+        />
+      )}
       <ToastView toast={toast} />
     </div>
+  );
+}
+
+// 打刻のときに位置情報が取れなかったときに出す画面（102番・案B）。
+//
+// 位置情報を完全に必須にすると、電波の届かない店舗で打刻できなくなり、
+// 勤怠が残らない事故につながります。そこで、理由を選べば打刻できる形にしました。
+// 選んだ理由は記録に残り、管理者にお知らせが飛びます。
+//
+// 「閉じる」はありません。打刻を途中で止めると勤怠が残らないため、
+// 理由を選んで打刻を終えるまで進めてもらいます。
+function LocationReasonModal({ kind, onClose, onConfirm }) {
+  const [code, setCode] = useState(null);
+  const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const what = kind === 'in' ? '出勤' : '退勤';
+  const ready = isLocationReasonReady(code, text);
+
+  return createPortal(
+    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center z-40 p-0 sm:p-4">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl w-full sm:max-w-sm max-h-[90vh] overflow-y-auto">
+        <div className="px-5 pt-5 pb-3 border-b border-slate-100 flex items-center gap-2">
+          <div className="w-9 h-9 rounded-xl bg-amber-50 flex items-center justify-center shrink-0">
+            <MapPin size={16} className="text-amber-600" />
+          </div>
+          <h3 className="font-bold text-[15px]">位置情報が取れませんでした</h3>
+        </div>
+
+        <div className="px-5 py-4 space-y-3">
+          <div className="text-[12.5px] text-slate-600">
+            {what}の打刻はこのあと記録されます。記録を残すために、
+            位置情報が取れなかった理由を選んでください。
+          </div>
+
+          <div className="space-y-2">
+            {LOCATION_REASON_OPTIONS.map((opt) => (
+              <button
+                key={opt.code}
+                onClick={() => setCode(opt.code)}
+                className={`w-full py-2.5 rounded-lg border-2 text-left px-3.5 ${
+                  code === opt.code ? 'border-amber-500 bg-amber-50' : 'border-slate-200'
+                }`}
+              >
+                <div className={`text-[13px] font-bold ${code === opt.code ? 'text-amber-700' : 'text-slate-600'}`}>
+                  {opt.label}
+                </div>
+                <div className={`text-[10.5px] ${code === opt.code ? 'text-amber-600' : 'text-slate-400'}`}>
+                  {opt.hint}
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {code === 'other' && (
+            <Field label="理由（必須）">
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                maxLength={LOCATION_REASON_MAX_TEXT}
+                placeholder="例）車の中で電波が入らなかった"
+                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-[13px]"
+              />
+            </Field>
+          )}
+
+          <div className="bg-blue-50 border border-blue-200 rounded-lg px-3 py-2 text-[11px] text-blue-700">
+            選んだ理由は記録に残り、管理者にお知らせが届きます。
+            {what}の時刻は、さきほどボタンを押した時刻のまま記録されます。
+          </div>
+
+          <button
+            onClick={async () => {
+              const reason = encodeLocationReason(code, text);
+              if (!reason) return;
+              setSaving(true);
+              await onConfirm(reason);
+              setSaving(false);
+            }}
+            disabled={!ready || saving}
+            className="w-full py-3 rounded-lg bg-slate-950 disabled:bg-slate-200 text-white text-[14px] font-bold"
+          >
+            {saving ? '記録しています…' : `この理由で${what}を記録する`}
+          </button>
+          <button
+            onClick={onClose}
+            disabled={saving}
+            className="w-full py-2 text-[12px] text-slate-400"
+          >
+            やめる（{what}を記録しない）
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
   );
 }
 
@@ -10408,13 +10567,19 @@ const BREAK_INPUT_CLASS = 'w-full box-border min-w-0 border border-slate-200 rou
 // 端末で位置情報を許可していない打刻は記録が空になるため、
 // 灰色のしるしにして「未取得」と分かるようにしています
 // （打刻そのものは記録されています）。
-function PunchLocationLink({ loc, what }) {
+function PunchLocationLink({ loc, what, reason = null }) {
   const url = punchMapUrl(loc);
   if (!url) {
+    // 位置情報が取れなかったとき、本人が理由を選んでいれば琥珀色にします。
+    // 理由は文字では出さず、しるしに触れたときの説明に入れています。
+    // 文字を足すと、幅の狭い画面で勤怠一覧の列がずれてしまうためです。
+    const label = locationReasonLabel(reason);
     return (
       <span
-        className="inline-flex items-center text-slate-300"
-        title={`${what}の位置情報は記録されていません（端末で許可されていない可能性があります）`}
+        className={`inline-flex items-center ${label ? 'text-amber-500' : 'text-slate-300'}`}
+        title={label
+          ? `${what}の位置情報は取れませんでした。本人が選んだ理由：${label}`
+          : `${what}の位置情報は記録されていません（端末で許可されていない可能性があります）`}
       >
         <MapPin size={11} />
       </span>
@@ -15644,7 +15809,8 @@ const HELP_STAFF = [
       { q: '遅刻早退控除はどう計算されますか', a: '1時間あたりの単価に、遅刻・早退の時間をかけて出します。時間は1時間未満の端数を15分単位で切り捨てます（00〜14分は0分、15〜29分は15分、30〜44分は30分、45〜59分は45分）。切り捨ては月の合計ではなく日ごとに行うため、たとえば14分の遅刻が5日あった場合は0分です。控除しない区分の分は、切り捨てる前に差し引いてから数えます。' },
       { q: '自分のシフトはどこで見られますか', a: '「勤怠」タブを開き、上の「シフト」を押すと、1か月分をまとめて確認できます。確定したシフトが取り込まれていればその内容が、まだであればご自身が提出した希望が表示されます。当日分は打刻画面の下にも「今日のシフト」として出ます。' },
       { q: '今日のシフトはどこで見られますか', a: '打刻画面の下に「今日のシフト」として表示されます。シフト上が休み・有給の日に出勤を押すと確認画面が出ますが、応援や代打の場合はそのまま出勤できます。理由を入力しておくと管理者に伝わります。' },
-      { q: '打刻した場所は記録されますか', a: '記録されます。不正打刻の防止のため、打刻時の位置情報を取得しています。スマートフォンで位置情報の許可を求められた場合は「許可」を選んでください。許可しないと打刻が記録されても位置情報が空になり、管理者側にアラートが出ます。' },
+      { q: '打刻した場所は記録されますか', a: '記録されます。不正打刻の防止のため、打刻時の位置情報を取得しています。スマートフォンで位置情報の許可を求められた場合は「許可」を選んでください。' },
+      { q: '「位置情報が取れませんでした」と出て打刻できません', a: '打刻はできます。位置情報が取れなかったときは、理由を選ぶ画面が出ます。当てはまるものを選んで「この理由で出勤（退勤）を記録する」を押すと、打刻が記録されます。理由は「建物の中で電波が届かない」「位置情報を許可していない」「端末の調子が悪い・時間がかかる」「その他」から選べます。「その他」を選んだときは、理由を書いてください。打刻の時刻は、はじめにボタンを押した時刻のまま記録されるので、理由を書くあいだに遅れることはありません。選んだ理由は記録に残り、管理者にお知らせが届きます。' },
     ],
   },
   {
@@ -15725,8 +15891,9 @@ const HELP_ADMIN = [
       { q: '出勤予定なのに打刻がない日を知るには', a: 'ダッシュボードのお知らせ一覧と、「勤怠」→「シフト」の確定シフトのカードに出ます。確定シフトで出勤になっている日のうち、出勤打刻がないものを拾っています。シフトが休みの日の打刻漏れは含みません。' },
       { q: '確定シフトはどう取り込みますか', a: 'スプレッドシートで組んだシフト表から取り込みます。シフト表を開いて「Brown Work」→「確定シフトを送る」を押すと、Brown Work に反映されます。確定シフトは自動では送りません（組みかけの内容がスタッフに見えてしまうのを避けるためです）。送るタイミングはこの操作で決めてください。なお、スタッフから集める「シフト希望」のほうは自動で取り込む設定ができます（シフト表の「Brown Work」→「自動取り込みの間隔を選ぶ」）。取り込んだ内容は「勤怠」→「シフト」の一番上で確認できます。氏名が一致しなかった方は、シフト表で「確定シフトを送る」を押したときのダイアログに出ます。' },
       { q: 'シフト外の出勤とは', a: 'スタッフが提出したシフトで「休み」「有給」になっている日に出勤した記録です。打刻は止めずに、確認画面を出したうえで記録に印を付けています。ダッシュボードと勤怠一覧の上部に直近30日分が出るほか、打刻された時点でお知らせも届きます。応援や代打での出勤はこれにあたるため、理由を見てご判断ください。' },
-      { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。' },
-      { q: '打刻した場所を確認するには', a: '「勤怠」→「勤怠一覧」で、出勤・退勤の時刻の下に小さな青いしるしが出ます。押すとGoogleマップが別のタブで開き、その打刻がどこで行われたかを見られます。月間ページでも同じように出ます。位置情報が記録されていない打刻は灰色のしるし（幅の狭い画面では「未取得」）になります。端末で位置情報が許可されていないと記録されませんが、打刻そのものは記録されています。' },
+      { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。なお、位置情報が取れなかった打刻では、本人が理由を選ばないと打刻が完了しません。その理由はお知らせとして届き、勤怠一覧でも確認できます。' },
+      { q: '打刻した場所を確認するには', a: '「勤怠」→「勤怠一覧」で、出勤・退勤の時刻の下に小さな青いしるしが出ます。押すとGoogleマップが別のタブで開き、その打刻がどこで行われたかを見られます。月間ページでも同じように出ます。位置情報が記録されていない打刻は、本人が選んだ理由があれば琥珀色のしるしになり、しるしに触れると理由が出ます。理由の記録がない古い打刻は灰色のしるしです。幅の狭い画面では、しるしの代わりに理由（「電波が届かない」など）が文字で出ます。' },
+      { q: '位置情報が取れなかった打刻の理由はどこで分かりますか', a: '3つの場所で分かります。①打刻された時点でお知らせが届きます（件名は「【位置情報なしの打刻】◯◯ - 出勤」のような形です）。②「勤怠」→「勤怠一覧」で、その打刻の琥珀色のしるしに触れると理由が出ます。③幅の狭い画面の勤怠一覧では、「打刻場所」の欄に理由が文字で出ます。理由は本人が選んだもので、あとから本人が書き換えることはできません。管理者は勤怠一覧から直せます。' },
       { q: '出勤規定日数の設定はどこですか', a: '「勤怠」→「その他」→「出勤規定日数設定」で、グループ別・月別に設定します。給与計算の基礎になる日数です。' },
     ],
   },
@@ -31589,6 +31756,9 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
       // 打刻したときの位置情報（地図のしるしに使います）
       clockInLocation: record?.clockInLocation || null,
       clockOutLocation: record?.clockOutLocation || null,
+      // 位置情報が取れなかったときに本人が選んだ理由
+      clockInLocationReason: record?.clockInLocationReason || null,
+      clockOutLocationReason: record?.clockOutLocationReason || null,
       breakMinutes: record ? getRecordedBreakMinutes(record, record.clockOut ? new Date(record.clockOut) : new Date()) : null,
       dateShort: formatAdminDate(dateStr).label,
       hasRecord: !!record,
@@ -31841,7 +32011,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       {/* 打刻した場所。押すと地図が開きます */}
                       {r.clockIn && (
                         <div className="mt-0.5 leading-none">
-                          <PunchLocationLink loc={r.clockInLocation} what="出勤" />
+                          <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
                         </div>
                       )}
                     </td>
@@ -31855,7 +32025,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       {/* 打刻した場所。押すと地図が開きます */}
                       {r.clockOut && (
                         <div className="mt-0.5 leading-none">
-                          <PunchLocationLink loc={r.clockOutLocation} what="退勤" />
+                          <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
                         </div>
                       )}
                     </td>
@@ -31938,16 +32108,16 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       <span className="inline-flex items-center gap-1">
                         出勤
                         {hasPunchLocation(r.clockInLocation)
-                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" />
-                          : <span className="text-slate-300">未取得</span>}
+                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                          : <span className={r.clockInLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockInLocationReason) || '未取得'}</span>}
                       </span>
                     )}
                     {r.clockOut && (
                       <span className="inline-flex items-center gap-1">
                         退勤
                         {hasPunchLocation(r.clockOutLocation)
-                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" />
-                          : <span className="text-slate-300">未取得</span>}
+                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                          : <span className={r.clockOutLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockOutLocationReason) || '未取得'}</span>}
                       </span>
                     )}
                   </div>
@@ -32063,6 +32233,9 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
         // 打刻したときの位置情報（地図のしるしに使います）
         clockInLocation: record?.clockInLocation || null,
         clockOutLocation: record?.clockOutLocation || null,
+        // 位置情報が取れなかったときに本人が選んだ理由
+        clockInLocationReason: record?.clockInLocationReason || null,
+        clockOutLocationReason: record?.clockOutLocationReason || null,
         // 遅刻・早退の基準。打刻した瞬間に記録へ書き込まれた値です
         scheduledStart: record?.scheduledStart || '',
         scheduledEnd: record?.scheduledEnd || '',
@@ -32278,7 +32451,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                         {/* 打刻した場所。押すと地図が開きます */}
                         {r.clockIn && (
                           <div className="mt-0.5 leading-none">
-                            <PunchLocationLink loc={r.clockInLocation} what="出勤" />
+                            <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
                           </div>
                         )}
                       </td>
@@ -32292,7 +32465,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                         {/* 打刻した場所。押すと地図が開きます */}
                         {r.clockOut && (
                           <div className="mt-0.5 leading-none">
-                            <PunchLocationLink loc={r.clockOutLocation} what="退勤" />
+                            <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
                           </div>
                         )}
                       </td>
@@ -32380,16 +32553,16 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                       <span className="inline-flex items-center gap-1">
                         出勤
                         {hasPunchLocation(r.clockInLocation)
-                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" />
-                          : <span className="text-slate-300">未取得</span>}
+                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                          : <span className={r.clockInLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockInLocationReason) || '未取得'}</span>}
                       </span>
                     )}
                     {r.clockOut && (
                       <span className="inline-flex items-center gap-1">
                         退勤
                         {hasPunchLocation(r.clockOutLocation)
-                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" />
-                          : <span className="text-slate-300">未取得</span>}
+                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                          : <span className={r.clockOutLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockOutLocationReason) || '未取得'}</span>}
                       </span>
                     )}
                   </div>
