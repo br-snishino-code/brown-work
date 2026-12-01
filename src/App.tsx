@@ -8,6 +8,12 @@ import {
   encodeLocationReason, isLocationReasonReady,
   locationReasonLabel, locationReasonShort, locationReasonNotice,
 } from './locationReason';
+// 交通費申請のカード形式（申請する画面だけ。管理者の承認画面は表のまま）
+import {
+  amountFieldOf, amountLabelOf, frequentRoutes, rowFromRoute,
+  leadingBlanks, usedDateKeys, cardDateLabel, cardRouteLabel,
+  swipeDecision, cappedOffset,
+} from './commuteCards';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
 // 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
 import {
@@ -82,7 +88,7 @@ import {
 import { parseBuildId, shouldPromptReload, buildTimeLabel } from './appVersion';
 import {
   commuteRowSubtotal, isSavableCommuteRow, commuteSavedTotal,
-  incompleteCommuteRows, incompleteCommuteLabel,
+  incompleteCommuteRows, incompleteCommuteLabel, isBlankCommuteRow,
 } from './commuteRows';
 import {
   correctionDiffLines, correctionBreakMinutes, correctionSummary,
@@ -33545,7 +33551,44 @@ function useCommuteRows(claims, initialRows) {
   }));
   const addRow = () => setRows((prev) => [...prev, emptyCommuteRow()]);
   const copyPrevRow = (i) => setRows((prev) => prev.map((r, idx) => (idx === i && i > 0 ? { ...prev[i - 1], date: r.date, note: '' } : r)));
-  const removeRow = (i) => setRows((prev) => prev.filter((_, idx) => idx !== i));
+
+  // カード形式の画面で使います。
+  // よく使う経路やカレンダーの日付から、中身の入った行を1つ足します。
+  // 空の行が余っていればそこへ入れ、無ければ末尾に足します
+  // （空の行が5つ並んだまま下に増えていくのを防ぐため）。
+  const addRowWith = (partial) => {
+    let placedAt = -1;
+    setRows((prev) => {
+      const blank = prev.findIndex((r) => isBlankCommuteRow(r));
+      if (blank >= 0) {
+        placedAt = blank;
+        return prev.map((r, idx) => (idx === blank ? { ...emptyCommuteRow(), ...partial } : r));
+      }
+      placedAt = prev.length;
+      return [...prev, { ...emptyCommuteRow(), ...partial }];
+    });
+    return placedAt;
+  };
+
+  // 消した行を1つだけ覚えておき、「元に戻す」で戻せるようにします。
+  // 指ではらうだけで消えるため、取り消す手立てが無いと取り返しがつきません。
+  const [lastRemoved, setLastRemoved] = useState(null);
+  const removeRow = (i) => {
+    const row = rows[i];
+    if (row) setLastRemoved({ row, index: i, at: Date.now() });
+    setRows((prev) => prev.filter((_, idx) => idx !== i));
+  };
+  const undoRemove = () => {
+    if (!lastRemoved) return;
+    const { row, index } = lastRemoved;
+    setRows((prev) => {
+      const next = [...prev];
+      next.splice(Math.min(index, next.length), 0, row);
+      return next;
+    });
+    setLastRemoved(null);
+  };
+  const clearUndo = () => setLastRemoved(null);
   // 画面に出す合計は、実際に保存される行だけで出します。
   // 以前はすべての行を足していたため、利用日・乗駅・降駅が足りない行の金額も
   // 合計に入り、保存した途端に 0円 になることがありました。
@@ -33556,9 +33599,415 @@ function useCommuteRows(claims, initialRows) {
   const toItems = () => rows
     .filter(isSavableCommuteRow)
     .map(({ recalled, subtotal, ...r }) => ({ ...r, subtotal: computeCommuteRowSubtotal(r) }));
-  const reset = (next) => setRows(next || Array.from({ length: 5 }, emptyCommuteRow));
+  const reset = (next) => {
+    setRows(next || Array.from({ length: 5 }, emptyCommuteRow));
+    setLastRemoved(null);
+  };
 
-  return { rows, setRows, updateRow, addRow, copyPrevRow, removeRow, total, incomplete, toItems, reset };
+  return {
+    rows, setRows, updateRow, addRow, addRowWith, copyPrevRow, removeRow,
+    lastRemoved, undoRemove, clearUndo,
+    total, incomplete, toItems, reset,
+  };
+}
+
+// 指ではらう動きを拾う仕組み。
+//
+// 【iPhoneで気をつけること】
+//   touchmove をふつうに受け取ると、iOS は画面のスクロールを優先し、
+//   こちらで止める手立てがありません（指の動きがスクロールに取られます）。
+//   { passive: false } を付けて受け取ると、はじめて止められます。
+//   pointermove だけに頼ると、iPhone で効かないことがあります。
+//   そのため touch と pointer の両方で受け、指の分を二重に拾わないよう
+//   pointerType が 'touch' のものは見送ります。
+//
+// axis  … 'x' なら横、'y' なら縦のはらいを見ます
+// limit … ここまで動かしたら「はらった」とみなします
+// both  … true なら、どちらの向きへはらっても受け取ります
+function useSwipe(axis, limit, both, onMove, onEnd) {
+  const ref = useRef(null);
+  // onMove / onEnd は描き直すたびに新しくなるため、
+  // そのまま使うと指の動きを拾う登録をやり直してしまいます。
+  // 入れ物に入れて、登録そのものは1回だけにします。
+  const cb = useRef({ onMove, onEnd });
+  cb.current = { onMove, onEnd };
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    let x0 = 0, y0 = 0, d = 0, holding = false, decided = null, moved = false;
+
+    const start = (x, y) => { x0 = x; y0 = y; d = 0; holding = true; decided = null; moved = false; };
+    const move = (x, y, ev) => {
+      if (!holding) return;
+      const mx = x - x0, my = y - y0;
+      const main = axis === 'x' ? mx : my;
+      const cross = axis === 'x' ? my : mx;
+      if (decided === null) {
+        // 直角の向きに大きく動いたときは、画面のスクロールに譲ります
+        if (Math.abs(cross) > 9 && Math.abs(cross) > Math.abs(main)) { holding = false; return; }
+        if (Math.abs(main) > 9) decided = true; else return;
+      }
+      moved = true;
+      d = both ? main : Math.max(0, main);
+      cb.current.onMove(cappedOffset(d, limit));
+      if (ev && ev.cancelable) ev.preventDefault();
+    };
+    const end = () => {
+      if (!holding) return;
+      holding = false;
+      // はらったときは、押したことにならないようにします。
+      // ただし、はらっただけでは押したことにならない（click が来ない）ので、
+      // この仕掛けは少し待って必ず外します。
+      // 外さないと、次に押したときまで止めてしまいます。
+      if (moved) {
+        const block = (e) => { e.stopPropagation(); e.preventDefault(); };
+        el.addEventListener('click', block, true);
+        setTimeout(() => el.removeEventListener('click', block, true), 350);
+      }
+      cb.current.onEnd(swipeDecision(d, limit) === 'remove', d);
+    };
+    const cancel = () => { holding = false; cb.current.onMove(0); };
+
+    const onTouchStart = (e) => { const t = e.touches[0]; if (t) start(t.clientX, t.clientY); };
+    const onTouchMove = (e) => { const t = e.touches[0]; if (t) move(t.clientX, t.clientY, e); };
+    const onPointerDown = (e) => { if (e.pointerType !== 'touch') start(e.clientX, e.clientY); };
+    const onPointerMove = (e) => { if (e.pointerType !== 'touch') move(e.clientX, e.clientY, e); };
+    const onPointerUp = (e) => { if (e.pointerType !== 'touch') end(); };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: false });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', end);
+    el.addEventListener('touchcancel', cancel);
+    el.addEventListener('pointerdown', onPointerDown);
+    el.addEventListener('pointermove', onPointerMove);
+    el.addEventListener('pointerup', onPointerUp);
+    el.addEventListener('pointercancel', cancel);
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', end);
+      el.removeEventListener('touchcancel', cancel);
+      el.removeEventListener('pointerdown', onPointerDown);
+      el.removeEventListener('pointermove', onPointerMove);
+      el.removeEventListener('pointerup', onPointerUp);
+      el.removeEventListener('pointercancel', cancel);
+    };
+  }, [axis, limit, both]);
+
+  return ref;
+}
+
+// 交通費を申請するときの入力画面（カード形式）。
+//
+// 【なぜ表をやめたか】
+//   横に10列ある表をスマートフォンで扱うと、拡大と横スクロールの往復になり、
+//   どの行を触っているのかも見失いがちでした。
+//   1件を1枚のカードにして、ふだん見たいこと（日付・区間・金額）だけを出し、
+//   中身は押したときに開く形にしています。
+//
+//   管理者が承認するときの画面は、これまでどおりの表のままです（CommuteRowsEditor）。
+//   何十人分もまとめて見るには、表のほうが一覧しやすいためです。
+function CommuteCardsEditor({ editor, targetMonth, claims }) {
+  const { rows, addRow, addRowWith, lastRemoved, undoRemove, clearUndo } = editor;
+  // 開いているカード。新しく足したものは開いた状態にします
+  const [openSet, setOpenSet] = useState(() => new Set([0]));
+  const toggleOpen = (i) => setOpenSet((prev) => {
+    const next = new Set(prev);
+    if (next.has(i)) next.delete(i); else next.add(i);
+    return next;
+  });
+
+  const routes = useMemo(() => frequentRoutes(claims), [claims]);
+  const days = useMemo(() => shiftMonthDays(targetMonth), [targetMonth]);
+  const used = usedDateKeys(rows);
+  const blanks = leadingBlanks(days);
+
+  const missingByNumber = {};
+  (editor.incomplete || []).forEach((r) => { missingByNumber[r.number] = r.missing; });
+
+  // よく使う経路を押したとき。日付は空のままにして、本人に選んでもらいます
+  const addFromRoute = (route) => {
+    const at = addRowWith(rowFromRoute(route));
+    setOpenSet((prev) => new Set([...prev, at]));
+  };
+  // カレンダーの日付を押したとき。よく使う経路の1番目があれば、それも入れます
+  const addForDay = (dateKey) => {
+    const base = routes[0] ? rowFromRoute(routes[0]) : {};
+    const at = addRowWith({ ...base, date: dateKey });
+    setOpenSet((prev) => new Set([...prev, at]));
+  };
+
+  return (
+    <div className="lg:grid lg:grid-cols-[320px_1fr] lg:gap-6 lg:items-start">
+      {/* 左側：よく使う経路とカレンダー。パソコンでは画面に貼り付いて付いてきます */}
+      <div className="space-y-3 lg:sticky lg:top-4">
+        {routes.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white p-3">
+            <div className="text-[11px] font-bold text-slate-500 mb-2">よく使う経路（押すと1件できます）</div>
+            <div className="space-y-1.5">
+              {routes.map((rt) => (
+                <button
+                  key={rt.key}
+                  onClick={() => addFromRoute(rt)}
+                  className="w-full flex items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-left hover:border-amber-400 hover:bg-amber-50"
+                >
+                  <span className="text-[12.5px] font-bold text-slate-700 truncate">{rt.from} → {rt.to}</span>
+                  <span className="text-[12px] font-mono text-slate-400 shrink-0">{formatYen(rt.amount)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="rounded-xl border border-slate-200 bg-white p-3">
+          <div className="text-[11px] font-bold text-slate-500 mb-2">
+            {monthKeyLabel(targetMonth)}（押すとその日の1件ができます）
+          </div>
+          <div className="grid grid-cols-7 gap-1">
+            {['日', '月', '火', '水', '木', '金', '土'].map((w) => (
+              <div key={w} className="text-center text-[9.5px] text-slate-400 font-bold">{w}</div>
+            ))}
+            {Array.from({ length: blanks }, (_, i) => <span key={`b${i}`} />)}
+            {days.map((d) => {
+              const isUsed = used.has(d.key);
+              return (
+                <button
+                  key={d.key}
+                  onClick={() => addForDay(d.key)}
+                  title={d.holidayName || ''}
+                  className={`aspect-square rounded-md text-[11.5px] font-bold flex items-center justify-center
+                    ${isUsed ? 'bg-amber-500 text-white'
+                      : d.isSunday || d.holidayName ? 'text-rose-500 hover:bg-rose-50'
+                      : d.isSaturday ? 'text-blue-500 hover:bg-blue-50'
+                      : 'text-slate-600 hover:bg-slate-100'}`}
+                >
+                  {d.day}
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-2 text-[10px] text-slate-400">
+            <span className="inline-block w-2.5 h-2.5 rounded-sm bg-amber-500 align-middle mr-1" />
+            入力済みの日
+          </div>
+        </div>
+      </div>
+
+      {/* 右側：申請するカードの一覧 */}
+      <div className="space-y-2 mt-3 lg:mt-0">
+        {rows.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 px-4 py-8 text-center text-[12px] text-slate-400">
+            まだ1件もありません。上の経路か日付を押すと作られます。
+          </div>
+        ) : rows.map((r, i) => (
+          <CommuteCard
+            key={i}
+            row={r}
+            index={i}
+            isOpen={openSet.has(i)}
+            onToggle={() => toggleOpen(i)}
+            editor={editor}
+            missing={missingByNumber[i + 1]}
+          />
+        ))}
+
+        <button onClick={addRow} className="w-full py-2.5 rounded-xl border border-dashed border-slate-300 text-[12.5px] font-bold text-slate-500 flex items-center justify-center gap-1 hover:border-amber-400 hover:text-amber-600">
+          <Plus size={14} />空の1件を足す
+        </button>
+      </div>
+
+      {lastRemoved && <CommuteUndoBar onUndo={undoRemove} onClose={clearUndo} />}
+    </div>
+  );
+}
+
+// カード1枚。指で左右どちらへはらっても消せます。
+function CommuteCard({ row, index, isOpen, onToggle, editor, missing }) {
+  const { updateRow, removeRow } = editor;
+  const elRef = useRef(null);
+  // 動かすのは画面の描き直しを通さず、その場で動かします（指に付いてくるように）
+  const place = (d) => {
+    if (elRef.current) elRef.current.style.transform = d ? `translateX(${d}px)` : '';
+  };
+  const swipeRef = useSwipe('x', 86, true, place, (removed) => {
+    if (removed) removeRow(index);
+    else place(0);
+  });
+  const setRefs = (el) => { elRef.current = el; swipeRef.current = el; };
+
+  // 描き直したときは、はらいかけの位置を戻します。
+  // （前の行が消えて繰り上がったとき、ずれたまま残らないように）
+  useEffect(() => { place(0); });
+
+  const amountField = amountFieldOf(row.calcMethod);
+  const subtotal = computeCommuteRowSubtotal(row);
+
+  return (
+    <div className="relative overflow-hidden rounded-xl">
+      {/* はらった先に見える、消すことを表す下地 */}
+      <div className="absolute inset-0 bg-rose-500 rounded-xl flex items-center justify-between px-5 text-white">
+        <Trash2 size={16} />
+        <span className="text-[11.5px] font-bold">はらうと消します</span>
+        <Trash2 size={16} />
+      </div>
+
+      <div
+        ref={setRefs}
+        className={`relative bg-white rounded-xl border touch-pan-y ${missing ? 'border-rose-300' : 'border-slate-200'}`}
+      >
+        {/* 見出し。押すと中身が開きます */}
+        <button onClick={onToggle} className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left">
+          <div className="min-w-0 flex-1">
+            <div className={`text-[12.5px] font-bold ${row.date ? 'text-slate-800' : 'text-slate-300'}`}>
+              {cardDateLabel(row.date)}
+            </div>
+            <div className="text-[11px] text-slate-400 truncate">{cardRouteLabel(row)}</div>
+          </div>
+          <div className="text-right shrink-0">
+            <div className={`text-[13px] font-bold font-mono ${missing ? 'text-slate-300 line-through' : 'text-slate-700'}`}>
+              {formatYen(subtotal)}
+            </div>
+            {row.recalled && <div className="text-[9.5px] font-bold text-emerald-600">前回の運賃</div>}
+          </div>
+          <ChevronDown size={15} className={`shrink-0 text-slate-300 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+        </button>
+
+        {missing && (
+          <div className="px-3.5 pb-2 text-[10.5px] font-bold text-rose-600">
+            {missing.join('・')}が未入力のため保存されません
+          </div>
+        )}
+
+        {isOpen && (
+          <div className="px-3.5 pb-3.5 pt-1 border-t border-slate-100 grid gap-x-3 gap-y-2.5 lg:grid-cols-3">
+            <Field label="利用日">
+              {/* スマホの日付入力は、いったん入れた日付を消す手立てが
+                  端末によって無いため、消すためのボタンを添える */}
+              <div className="flex items-center gap-1">
+                <input
+                  type="date" value={row.date}
+                  onChange={(e) => updateRow(index, 'date', e.target.value)}
+                  style={DATE_INPUT_STYLE}
+                  className="flex-1 min-w-0 box-border border border-slate-200 rounded-lg bg-white text-slate-800 px-2 py-1.5 font-mono text-[12.5px]"
+                />
+                {row.date && (
+                  <button
+                    type="button" onClick={() => updateRow(index, 'date', '')}
+                    aria-label="利用日を消す"
+                    className="shrink-0 w-8 h-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+              {index > 0 && (
+                <button onClick={() => editor.copyPrevRow(index)} className="mt-1 text-[10.5px] font-bold text-amber-600">
+                  ↑ ひとつ上の内容をコピー
+                </button>
+              )}
+            </Field>
+
+            <Field label="勤務先">
+              <input value={row.workplace} onChange={(e) => updateRow(index, 'workplace', e.target.value)}
+                placeholder="auショップ桂"
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px]" />
+            </Field>
+
+            <Field label="乗物">
+              <input value={row.transport} onChange={(e) => updateRow(index, 'transport', e.target.value)}
+                placeholder="阪急"
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px]" />
+            </Field>
+
+            <Field label="乗駅">
+              <input value={row.fromStation} onChange={(e) => updateRow(index, 'fromStation', e.target.value)}
+                placeholder="西向日"
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px]" />
+            </Field>
+
+            <Field label="降駅">
+              <input value={row.toStation} onChange={(e) => updateRow(index, 'toStation', e.target.value)}
+                placeholder="桂"
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px]" />
+            </Field>
+
+            <Field label="算出方法">
+              <select value={row.calcMethod} onChange={(e) => updateRow(index, 'calcMethod', e.target.value)}
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px] bg-white">
+                {COMMUTE_CALC_METHODS.map((m) => <option key={m.key} value={m.key}>{m.label}</option>)}
+              </select>
+            </Field>
+
+            <Field label={amountLabelOf(row.calcMethod)}>
+              {amountField ? (
+                <input
+                  type="number" inputMode="numeric"
+                  value={row[amountField]}
+                  onChange={(e) => updateRow(index, amountField, e.target.value)}
+                  placeholder="0"
+                  className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 font-mono text-[12.5px]"
+                />
+              ) : (
+                <div className="px-2.5 py-1.5 text-[12px] text-slate-400">定期の範囲内のため0円です</div>
+              )}
+              {row.fromStation && row.toStation && (
+                <a href={yahooTransitUrl(row.fromStation, row.toStation)} target="_blank" rel="noopener noreferrer"
+                  className="mt-1 inline-block text-[10.5px] font-bold text-blue-600">
+                  経路と運賃を調べる ↗
+                </a>
+              )}
+            </Field>
+
+            <Field label="備考">
+              <input value={row.note} onChange={(e) => updateRow(index, 'note', e.target.value)}
+                className="w-full border border-slate-200 rounded-lg px-2.5 py-1.5 text-[12.5px]" />
+            </Field>
+
+            <div className="lg:col-span-3 flex items-center justify-between pt-1">
+              <span className="text-[10.5px] text-slate-400">左右どちらにはらっても、この1件を消せます</span>
+              <button onClick={() => removeRow(index)}
+                className="flex items-center gap-1 text-[11.5px] font-bold text-slate-400 hover:text-rose-500">
+                <Trash2 size={13} />この1件を消す
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// 消したあとに出る帯。下にはらうか、7秒待つと引っ込みます。
+function CommuteUndoBar({ onUndo, onClose }) {
+  const elRef = useRef(null);
+  const place = (d) => {
+    if (elRef.current) elRef.current.style.transform = d ? `translateY(${d}px)` : '';
+  };
+  const swipeRef = useSwipe('y', 40, false, place, (done) => {
+    if (done) onClose();
+    else place(0);
+  });
+  const setRefs = (el) => { elRef.current = el; swipeRef.current = el; };
+
+  useEffect(() => {
+    const t = setTimeout(onClose, 7000);
+    return () => clearTimeout(t);
+  }, [onClose]);
+
+  return createPortal(
+    <div className="fixed left-0 right-0 bottom-4 z-30 flex justify-center px-4 pointer-events-none">
+      <div
+        ref={setRefs}
+        className="pointer-events-auto flex items-center gap-3 rounded-xl bg-slate-900 text-white px-4 py-2.5 shadow-lg touch-pan-x"
+      >
+        <span className="text-[12px]">1件を消しました</span>
+        <button onClick={onUndo} className="text-[12px] font-bold text-amber-300 underline">元に戻す</button>
+        <span className="text-[10px] text-slate-400">下にはらうと消えます</span>
+      </div>
+    </div>,
+    document.body
+  );
 }
 
 function CommuteRowsEditor({ editor }) {
@@ -33760,7 +34209,7 @@ function CommuteExpenseClaimSection({ session, claims, onSubmit, onUpdate, onSav
             <div>・この月に交通費が無い場合は、空のまま保存すれば「0円」として記録できます。</div>
           </div>
 
-          <CommuteRowsEditor editor={editor} />
+          <CommuteCardsEditor editor={editor} targetMonth={targetMonth} claims={claims} />
 
           <div className="flex items-center justify-between bg-slate-900 text-white rounded-xl px-4 py-3">
             <span className="text-[12.5px] font-bold">合計金額</span>
