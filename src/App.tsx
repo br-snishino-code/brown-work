@@ -24,6 +24,11 @@ import {
   encodeExemptionReason, exemptionReasonLabel, isExemptionReady,
   exemptionMap, exemptionShortLabel, canExempt,
 } from './weekendExemption';
+// 欠勤控除のもとになる項目（既定は基本給のみ）
+import {
+  ABSENCE_CAUTION_ITEMS, isAbsenceCautionItem, parseAbsenceItems,
+  absenceAllowanceTotal, absenceBaseLabel,
+} from './absenceItems';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
 // 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
 import {
@@ -16024,6 +16029,9 @@ const HELP_ADMIN = [
       { q: '毎朝の打刻漏れのお知らせを使うには', a: '「スタッフ管理」→「管理者権限」を開き、「打刻漏れの朝のお知らせ」で設定します。①「この仕組みを使う」にチェックを入れます。②送る時刻を選びます。③始業から何分すぎたら知らせるかを選びます。④送り先のメールアドレスを入れます（複数ならカンマ区切り）。⑤「保存する」を押します。保存すると「毎朝◯◯ごろ、◯件の宛先に送ります」と出れば成功です。送り先は、個人情報の変更や年末調整のお知らせ（上の「通知メールの送信先」）とは別に設定できます。' },
       { q: '朝のお知らせは誰が対象になりますか', a: '確定シフトが「出勤」の日で、出勤打刻がまだの方です。シフトが「休み」「有給」の日と、退職された方は含みません。始業時刻から設定した分数（既定は15分）をすぎている方だけを挙げるので、まだ始業前の方は入りません。始業時刻は、スタッフごとに登録されている規定勤怠時間から取っています。確定シフトには時刻が入っていないためです。早番・遅番など複数のパターンを登録している方は、いちばん小さい番号のパターンの時刻で判定されます。' },
       { q: '朝のお知らせが届きません', a: '次の順にご確認ください。①「スタッフ管理」→「管理者権限」の「打刻漏れの朝のお知らせ」で、「この仕組みを使う」にチェックが入っているか。②送り先のメールアドレスが入っているか。③その日に出勤予定の方が全員打刻していれば、送られません（送る内容がないため）。④迷惑メールに入っていないか。それでも届かない場合は、定時実行の設定（Supabaseの104番のSQL）が済んでいない可能性があります。' },
+      { q: '欠勤控除で手当も引くようにするには', a: '「給与」→「給与の設定」→「欠勤控除のもとになる項目」を開き、対象にする手当にチェックを入れて「保存する」を押します。既定は基本給のみで、何も選ばなければこれまでと同じ金額です。1日あたりの単価は「（基本給＋選んだ手当）÷ 所定労働日数」で出します。設定したあとは、給与計算の画面の欠勤控除の案内に「基本給 300,000円＋役職手当 20,000円 ÷ …」のように根拠が出ます。なお、何をどれだけ引くかは賃金規程の定めに従う必要があります。規程に定めのない控除は、賃金の全額払い（労働基準法第24条）に反する恐れがあるため、設定の前に規程をご確認ください。' },
+      { q: '欠勤控除に手当を入れると、遅刻早退控除も変わりますか', a: '変わります。遅刻早退控除の1日あたり単価も、同じもとになる金額（基本給＋選んだ手当）から出します。どちらも「働かなかった分を払わない」もので、基礎がずれると明細の中で辻褄が合わなくなるためです。' },
+      { q: '通勤手当を欠勤控除の対象にしてもよいですか', a: '設定はできますが、確認が必要です。1か月の定期代で支給している場合、欠勤した日があっても定期代そのものは変わりません。それを日割りで引くと、実際には減っていない費用まで差し引くことになります。実費精算（日ごとの運賃）で払っている場合は、そもそも出勤した日のぶんだけ払うので、欠勤控除の対象にする必要がありません。設定画面でも、選んだときに注意が出ます。' },
       { q: '当日欠勤して別の日に振り替えたときはどうしますか', a: '土日祝皆勤手当では、その日を「欠勤に数えない」ように設定できます。やり方は2つあります。①「勤怠」→「勤怠一覧」でその日を表示し、日付の下にある「欠勤に数えない」を押します。②「給与」→「給与計算」でその方の月を開き、「土日祝の出欠」の赤い「欠勤」のしるしを押します。どちらも理由を選ぶ画面が出ます（別の日に振り替えて出勤した／店舗都合の休み／会社の指示による休み／その他）。設定すると、しるしが琥珀色に変わり、その月の欠勤日数から外れます。理由は記録に残るので、あとから「なぜ手当が減らなかったのか」を確かめられます。なお、これは土日祝皆勤手当の計算だけに効きます。賃金そのもの（欠勤控除）には影響しません。' },
       { q: '「欠勤に数えない」を取り消すには', a: 'もう一度同じボタンを押すと、画面の下に「取り消して、欠勤に戻す」が出ます。押すと元に戻ります。明細を発行したあとは変えられません。' },
       { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。なお、位置情報が取れなかった打刻では、本人が理由を選ばないと打刻が完了しません。その理由はお知らせとして届き、勤怠一覧でも確認できます。' },
@@ -16054,7 +16062,7 @@ const HELP_ADMIN = [
       { q: 'インセンティブを給与明細に入れるには', a: '「給与」タブの「インセンティブ」で、Excelファイルから取り込みます（マスター管理者のみ）。まず対象の年月を選びます。ここで選ぶのは「働いた月」です。たとえば9月分の勤務で出たインセンティブは「9月」を選んでください（当月末締め・翌月25日払いのため、この明細は10月25日にお支払いするものです）。選ぶとすぐ下にその明細の支給日が出るので、取り違えていないかご確認いただけます。次に「ひな形をダウンロード（在籍スタッフ入り）」を押すと、在籍スタッフのスタッフコードと氏名が入ったExcelが出ます。金額の列に支給額を入れて保存し、「Excelファイルを選ぶ」で読み込ませてください。読み込むと一覧が出て、1行ずつ「反映します」「変わりません」「公開済みのため反映しません」「この月の給与明細がまだありません」「取り込めません」のどれかが表示されます。中身を確かめてから「◯件を給与明細に反映する」を押すと、支給項目「インセンティブ（◯月分）」として入ります。金額の計算はExcelの側でおこない、システムは入れるだけです。何度取り込んでも同じ項目が書き換わるので、二重には増えません。金額を空または0にすると、その方のインセンティブの行を取り除きます。公開済みの明細は書き換えません（スタッフが受け取った控えと食い違うため）。直す場合は、いったん非公開にしてから取り込んでください。給与明細をまだ作っていない月は取り込めないため、先に明細を作ってください。' },
       { q: 'インセンティブのExcelはどう作りますか', a: '見出しの行に「スタッフコード」「氏名」「金額」の3つを並べてください（この言葉のままでお願いします）。読むのは1番目のシートだけです。ひな形をダウンロードすると、1行目と2行目は見出しの上の余白、3行目が見出しになっています。1行目と2行目は自由に書き換えてかまいませんが、見出しの行はそのままにしてください。人を探すときはスタッフコードを先に見ます。コードが空のときは氏名で探しますが、表記ゆれで合わないことがあるため、コードを入れていただくのが確実です。金額はカンマや「円」が付いていても読み取ります。読み取れない文字が入っている行は「取り込めません」と出て、その行だけ飛ばします。' },
       { q: '年末調整の進め方', a: '「人材」タブの年末調整で、スタッフから提出された内容を確認し、承認します。見出しの横に提出済みの人数が出ます。未提出の方がいるときは「未提出の◯名に入力依頼を送る」が表示され、お知らせとメールをまとめて送れます（この送信はマスター管理者のみ行えます）。承認したことはアプリ内のお知らせでのみ伝わり、メールは送りません。差し戻した場合は再提出が必要なため、メールでもお知らせします。' },
-      { q: '給与の設定にはどんな項目がありますか', a: '「給与」タブの「給与の設定」に8つあります。「支給・控除項目一覧」＝明細に出す項目の名前・並び順・0円の行を出すか・端数の丸め方。「所定勤務時間」＝グループごとの始業・終業。「計算のきまり」＝残業と深夜の割増率、欠勤控除・遅刻早退控除の単価の出し方。「法定休日の決め方」＝どの曜日を法定休日とするか。「社会保険の料率」＝健康保険・介護保険・厚生年金の料率（全スタッフ共通）。「給与の支給日」＝締め月に対していつ支払うか。「割増基礎単価に入れる項目」＝残業代のもとになる手当。「みなし残業」＝グループごとの固定残業時間。いずれもマスター管理者のみが操作できます。' },
+      { q: '給与の設定にはどんな項目がありますか', a: '「給与」タブの「給与の設定」に9つあります。「支給・控除項目一覧」＝明細に出す項目の名前・並び順・0円の行を出すか・端数の丸め方。「所定勤務時間」＝グループごとの始業・終業。「計算のきまり」＝残業と深夜の割増率、欠勤控除・遅刻早退控除の単価の出し方。「法定休日の決め方」＝どの曜日を法定休日とするか。「社会保険の料率」＝健康保険・介護保険・厚生年金の料率（全スタッフ共通）。「給与の支給日」＝締め月に対していつ支払うか。「割増基礎単価に入れる項目」＝残業代のもとになる手当。「欠勤控除のもとになる項目」＝欠勤控除・遅刻早退控除のもとになる手当（既定は基本給のみ）。「みなし残業」＝グループごとの固定残業時間。いずれもマスター管理者のみが操作できます。' },
       { q: '社会保険の料率はどこで設定しますか', a: '「給与」タブの「給与の設定」→「社会保険の料率」です。全スタッフ共通の設定で、健康保険料率・介護保険料率・厚生年金料率の3つを入れます。健康保険料率は協会けんぽの都道府県支部ごとに異なり、毎年3月分（4月納付分）から変わるため、京都支部の最新の料率表をご確認のうえ入れてください。介護保険料率と厚生年金料率は全国一律です。通常の範囲から外れた値を入れると「入れ間違いかもしれません」と出ますが、そのまま保存することもできます。料率を変えても、すでに作ってある給与明細の金額は変わりません。作り直しが要ります。' },
       { q: '給与の支給日を設定するには', a: '「給与」タブの「給与の設定」→「給与の支給日」です。「当月」か「翌月」を選び、日を入れます。印刷した給与明細の頭に「◯年◯月◯日 支給」として出ます。給与計算そのものには使いません。「その日が土日祝のとき」で、前の営業日に前倒し・次の営業日に後ろ倒し・動かさない、から選べます。設定を開くと12か月ぶんの支給日が並び、動いた月はその理由も出るので、取り違えに気づけます。12月31日・1月2日・1月3日は祝日ではないため動きません。' },
       { q: '給与明細を予約した日時に公開するには', a: '「給与」タブの対象月を選ぶと、明細一覧の上に「予約公開（◯年◯月分）」が出ます。公開する日時を入れて「予約する」を押すと、その時刻にその月の下書きをまとめて公開し、本人へお知らせとメールを送ります。日時を変えるときは「予約をやり直す」、やめるときは「取り消す」です。きっかりその時刻ではなく、15分ほどの幅があります。勤怠の最終承認が済んでいない方の明細は公開されず、下書きのまま残ります。残した方がいたときは、管理者へお知らせが届き、予約の画面にもお名前が出ます。賞与明細も同じように回ごとに予約できます。' },
@@ -20512,6 +20520,35 @@ function premiumBaseAllowanceTotal({ settings, employeeItems = [], groupItems = 
   return { total, parts };
 }
 
+// ---- 欠勤控除のもとになる項目 ----
+// これまでは基本給だけでした（ジョブカンと同じ出し方）。
+// 賃金規程で手当も対象にしている場合に備えて、画面から選べるようにします。
+// 何も選ばなければ基本給のみで、これまでと同じ金額になります。
+//
+// ⚠ 遅刻早退控除の1日あたり単価も、同じもとになる金額から出します。
+//   どちらも「働かなかった分を払わない」もので、
+//   基礎がずれると明細の中で辻褄が合わなくなるためです。
+const SETTING_ABSENCE_DEDUCTION_ITEMS = 'absence_deduction_items';
+
+async function saveAbsenceDeductionItems(labels, actor = null) {
+  const slim = parseAbsenceItems(JSON.stringify(labels || []));
+  const { error } = await supabase.from('app_settings').upsert(
+    {
+      key: SETTING_ABSENCE_DEDUCTION_ITEMS,
+      value: JSON.stringify(slim),
+      updated_by: actor?.id || null,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' }
+  );
+  if (error) {
+    console.error('欠勤控除の対象項目の保存に失敗しました', error);
+    return { ok: false, message: error.message || '' };
+  }
+  await logAudit(actor, '欠勤控除の対象項目を変更', slim.length > 0 ? slim.join('／') : '基本給のみ');
+  return { ok: true };
+}
+
 // ---- 計算のきまり（割増率と控除単価の出し方） ----
 // これまでコードに書いていた数字と出し方を、画面から変えられるようにします。
 //
@@ -21694,7 +21731,7 @@ function AbsentCandidateNote({ days, typed, isPublished, importedAt = null, onAp
   );
 }
 
-function AbsenceDeductionNote({ deduction, current, onApply, isPublished, wageType }) {
+function AbsenceDeductionNote({ deduction, current, onApply, isPublished, wageType, baseLabel = '' }) {
   // 時給制・日給制は働いた時間（日数）ぶんを払う形なので、欠勤控除そのものがありません
   if (!deduction || wageType !== 'monthly') return null;
   if (deduction.absentDays <= 0 && !current) return null;
@@ -21727,10 +21764,15 @@ function AbsenceDeductionNote({ deduction, current, onApply, isPublished, wageTy
         {differs && !isPublished && <span className="ml-1.5 text-[10.5px]">（下の支給欄の金額と違います）</span>}
       </div>
       <div>
-        基本給 {formatYen(deduction.baseAmount)} ÷ 出勤規定日数 {deduction.prescribedDays}日
+        {baseLabel || `基本給 ${formatYen(deduction.baseAmount)}`} ÷ 出勤規定日数 {deduction.prescribedDays}日
         ＝ 1日あたり <b>{formatYen(deduction.unit)}</b>（1円未満切り捨て）
         × 欠勤 {deduction.absentDays}日
       </div>
+      {baseLabel && (
+        <div className="text-[10.5px] opacity-80">
+          手当を含めているのは「給与の設定」→「欠勤控除のもとになる項目」の設定によるものです。
+        </div>
+      )}
       <div className="text-[10.5px] opacity-80">
         支給項目に<b>マイナスの金額</b>で入ります。欠勤で減るのは賃金そのものなので、
         支給側で引かないと雇用保険と所得税の対象額が減りません。
@@ -22012,6 +22054,135 @@ function FormulaEditor({ value, onChange }) {
             <div className="font-mono">【基本給】* 10%</div>
             <div className="font-mono">min(【基本給】* 5%, 20000)</div>
             <div className="font-mono">round(30000 *【実出勤日数】/【出勤規定日数】)</div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---- 欠勤控除のもとになる項目の設定（給与の設定・全社共通） ----
+//
+// 既定は「基本給のみ」です。賃金規程で手当も対象にしている場合だけ選びます。
+// 規程に定めのない控除は、賃金の全額払い（労働基準法第24条）に反する恐れがあるため、
+// 画面でもそのことを伝えています。
+function AbsenceItemsSettings({ settings, actor, isMasterAdmin, onSaved }) {
+  const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState(() => new Set(parseAbsenceItems(settings?.[SETTING_ABSENCE_DEDUCTION_ITEMS])));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [done, setDone] = useState('');
+
+  const savedJson = settings?.[SETTING_ABSENCE_DEDUCTION_ITEMS] || '';
+  useEffect(() => {
+    setPicked(new Set(parseAbsenceItems(savedJson)));
+  }, [savedJson]);
+
+  if (!isMasterAdmin) return null;
+
+  // 対象は「使う」にしている支給項目のうち、毎月決まって払うもの。
+  // 残業手当や交通費精算などの自動計算は、毎月変わるものなので含めません。
+  const candidates = payrollItemsOf(settings, 'payment')
+    .filter((x) => x.label !== '基本給' && x.source !== 'auto');
+
+  const toggle = (label) => {
+    setError(''); setDone('');
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(label)) next.delete(label); else next.add(label);
+      return next;
+    });
+  };
+
+  // 選んでいる手当のうち、とくに確認したほうがよいもの
+  const caution = Array.from(picked).filter((label) => isAbsenceCautionItem(label));
+  const count = picked.size;
+
+  const save = async () => {
+    setError(''); setDone(''); setSaving(true);
+    const res = await saveAbsenceDeductionItems(Array.from(picked), actor);
+    setSaving(false);
+    if (!res.ok) { setError(`保存できませんでした。${res.message}`); return; }
+    setDone('欠勤控除のもとになる項目を保存しました。これから作る給与明細に使われます。');
+    if (onSaved) await onSaved();
+  };
+
+  return (
+    <div className="rounded-xl border border-slate-200 overflow-hidden">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="w-full px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center gap-2 flex-wrap text-left"
+      >
+        <span className="text-[12px] font-bold text-slate-600">欠勤控除のもとになる項目</span>
+        <span className="text-[11px] text-slate-400">
+          {count > 0 ? `基本給＋${count}項目` : '基本給のみ'}
+        </span>
+        {caution.length > 0 && (
+          <span className="text-[10.5px] font-bold text-amber-700">要確認 {caution.length}項目</span>
+        )}
+        <span className="ml-auto text-[11px] font-bold text-slate-500">{open ? '閉じる' : '開く'}</span>
+      </button>
+
+      {open && (
+        <div className="px-3.5 py-3 space-y-3">
+          {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">{error}</div>}
+          {done && <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-700">{done}</div>}
+
+          <div className="text-[10.5px] text-slate-500 leading-relaxed">
+            欠勤した日数ぶんを引くときの、もとになる金額です（月給制の方のみ）。
+            <b className="block pt-0.5">基本給は必ず対象です。ここで選ぶのは、それに足す手当です。</b>
+            1日あたりの単価は「（基本給＋選んだ手当）÷ 所定労働日数」で出します。
+            <b className="block pt-0.5 text-slate-600">
+              遅刻早退控除の1日あたり単価も、同じもとになる金額から出します。
+            </b>
+          </div>
+
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[10.5px] text-amber-800 leading-relaxed">
+            <b className="block">賃金規程に定めがあるかをご確認ください。</b>
+            何をどれだけ引くかは、賃金規程の定めに従う必要があります。
+            規程に定めのない控除は、賃金の全額払い（労働基準法第24条）に反する恐れがあります。
+            この設定は規程を読み替えるものではなく、規程どおりに計算するためのものです。
+          </div>
+
+          {candidates.length === 0 ? (
+            <div className="px-2.5 py-6 text-center text-[11.5px] text-slate-300">
+              対象になる手当がありません。支給・控除項目一覧で手当を足すと、ここに出ます。
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {candidates.map((x) => {
+                const on = picked.has(x.label);
+                const warn = on && isAbsenceCautionItem(x.label);
+                return (
+                  <label key={x.label} className="flex items-start gap-2 text-[11.5px] text-slate-700">
+                    <input type="checkbox" checked={on} onChange={() => toggle(x.label)} className="mt-0.5 shrink-0" />
+                    <span className="min-w-0">
+                      <b>{x.label}</b>
+                      <span className="text-[10.5px] text-slate-400 pl-1.5">{PAYROLL_ITEM_SOURCES[x.source] || ''}</span>
+                      {warn && (
+                        <span className="block text-[10.5px] font-bold text-amber-700">
+                          1か月の定期代で払っている場合、欠勤しても実際の費用は減りません。
+                          日割りで引くと、減っていない費用まで差し引くことになります。ご確認ください。
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              onClick={save}
+              disabled={saving}
+              className="py-2 px-4 rounded-lg bg-slate-950 disabled:bg-slate-200 text-white text-[12.5px] font-bold"
+            >
+              {saving ? '保存中…' : '保存する'}
+            </button>
+            <span className="text-[10.5px] text-slate-400">
+              {count > 0 ? `基本給＋${Array.from(picked).join('・')}` : '基本給のみ（これまでと同じ）'}
+            </span>
           </div>
         </div>
       )}
@@ -30005,6 +30176,12 @@ function PayrollSettingsTab({ settings, employeeAccounts = [], groupAttendanceSc
         isMasterAdmin={isMasterAdmin}
         onSaved={onRefresh}
       />
+      <AbsenceItemsSettings
+        settings={settings}
+        actor={session}
+        isMasterAdmin={isMasterAdmin}
+        onSaved={onRefresh}
+      />
       <DeemedOvertimeSettings
         settings={settings}
         employeeAccounts={employeeAccounts}
@@ -30167,6 +30344,16 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
       })
     : { total: 0, parts: [] };
 
+  // 欠勤控除・遅刻早退控除のもとになる金額。
+  // 設定で手当を選んでいれば、基本給に足します（既定は基本給のみ）。
+  const absenceExtra = employee
+    ? absenceAllowanceTotal({
+        wanted: parseAbsenceItems(settings?.[SETTING_ABSENCE_DEDUCTION_ITEMS]),
+        employeeItems: employeeSalaryItems,
+        groupItems: payrollItemsForEmployee(settings, 'payment', employee, {}, payrollItemOverrides[employee?.id]),
+      })
+    : { total: 0, parts: [] };
+
   // 日給制の1日の所定労働時間。給与規定グループの所定勤務時間から出します
   //（始業〜終業 − 自動休憩）。残業の割増基礎単価の分母になります。
   const groupHours = employee ? groupWorkHoursFor(employee, settings) : null;
@@ -30202,11 +30389,14 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
     premiumBaseAllowance: premiumBase.total,
   }) : null;
 
+  // 欠勤控除・遅刻早退控除のもとになる金額（基本給＋設定で選んだ手当）
+  const absenceBaseAmount = Math.max(0, Math.round(Number(preview?.baseAmount) || 0)) + absenceExtra.total;
+
   // 遅刻早退控除を「1日あたり単価 ÷ 1日の所定労働時間」で出すときに使う1日単価。
   // 欠勤控除と同じ出し方にそろえるため、欠勤日数0で単価だけを出しています。
   const dayUnitAmount = employee && preview
     ? (computeAbsenceDeduction({
-        baseAmount: preview.baseAmount,
+        baseAmount: absenceBaseAmount,
         prescribedDays: attendanceDays,
         absentDays: 0,
         mode: formulas.absenceUnit,
@@ -30231,7 +30421,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
   // 欠勤控除。画面の欠勤日数から出します（欠勤日数は手で直せるため、state を見ます）。
   // 金額は自動では入れず、下の案内から「入れる」を押してもらいます。
   const absenceDeduction = employee && preview ? computeAbsenceDeduction({
-    baseAmount: preview.baseAmount,
+    baseAmount: absenceBaseAmount,
     prescribedDays: attendanceDays,
     absentDays: Number(absentDays) || 0,
     rounding: payrollRoundingFor(settings, 'payment', ABSENCE_DEDUCTION_LABEL),
@@ -30241,7 +30431,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
 
   // 欠勤控除を入れたときの根拠。備考が空のときだけ、これを備考に入れます
   const absenceNote = absenceDeduction && absenceDeduction.amount > 0 && employee
-    ? `欠勤控除：基本給 ${formatYen(absenceDeduction.baseAmount)} ÷ 出勤規定日数 ${absenceDeduction.prescribedDays}日`
+    ? `欠勤控除：${absenceBaseLabel(preview.baseAmount, absenceExtra.parts)} ÷ 出勤規定日数 ${absenceDeduction.prescribedDays}日`
       + `（${attendanceSource === 'personal' ? 'この方だけの設定' : `${employee.mainGroup}の設定`}）`
       + ` ＝ 1日 ${formatYen(absenceDeduction.unit)} × 欠勤 ${absenceDeduction.absentDays}日`
     : '';
@@ -30356,7 +30546,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
       dayUnitAmount,
     });
     const draftAbsence = computeAbsenceDeduction({
-      baseAmount: preview.baseAmount,
+      baseAmount: absenceBaseAmount,
       prescribedDays: attendanceDays,
       absentDays: Number(absentDaysValue) || 0,
       rounding: payrollRoundingFor(settings, 'payment', ABSENCE_DEDUCTION_LABEL),
@@ -30849,6 +31039,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
         <AbsenceDeductionNote
           deduction={absenceDeduction}
           wageType={wageType}
+          baseLabel={absenceExtra.parts.length > 0 ? absenceBaseLabel(preview?.baseAmount, absenceExtra.parts) : ''}
           current={paymentItems.find((it) => String(it.label).trim() === ABSENCE_DEDUCTION_LABEL)?.amount ?? null}
           isPublished={isPublished}
           onApply={() => setPaymentItems((prev) => {
