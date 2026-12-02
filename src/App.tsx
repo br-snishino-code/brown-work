@@ -18,6 +18,12 @@ import {
 import {
   paidLeaveDaysInMonth, absentCandidateDays, dayListLabel, differsFromCounted,
 } from './payrollAttendance';
+// 土日祝の欠勤を「この日は数えない」と決める仕組み（106番）
+import {
+  WEEKEND_EXEMPTION_REASONS, EXEMPTION_MAX_TEXT,
+  encodeExemptionReason, exemptionReasonLabel, isExemptionReady,
+  exemptionMap, exemptionShortLabel, canExempt,
+} from './weekendExemption';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
 // 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
 import {
@@ -1489,7 +1495,7 @@ function ToastView({ toast }) {
 // 以降のコンポーネント（LoginScreenなど）は一切変更していません。
 // ============================================================
 
-const EMPTY_DATA = { accounts: [], records: {}, corrections: [], notifications: [], leaveRequests: [], leaveBalances: {}, payrollRecords: [], auditLogs: [], profileUpdateRequests: [], groupLeaveSchedules: {}, employeeAttendanceSchedules: {}, leaveGrants: [], leaveGrantsReady: true, announcements: [], yearEndAdjustments: [], commuteExpenseClaims: [], resignationReasons: [], monthlyConfirmations: [], shiftPeriods: [], shiftRequests: [], shiftTablesReady: true, bonusRecords: [], bonusTableReady: true, leavePeriods: [], leavePeriodsReady: true, payrollItemOverrides: {}, payrollItemOverridesReady: true, shiftAssignments: [], shiftAssignmentReady: true, shiftImportLogs: [], shiftNameAliases: [], shiftChanges: [], loginAttempts: [], settings: {} };
+const EMPTY_DATA = { accounts: [], records: {}, corrections: [], notifications: [], leaveRequests: [], leaveBalances: {}, payrollRecords: [], auditLogs: [], profileUpdateRequests: [], groupLeaveSchedules: {}, employeeAttendanceSchedules: {}, leaveGrants: [], leaveGrantsReady: true, announcements: [], yearEndAdjustments: [], commuteExpenseClaims: [], resignationReasons: [], monthlyConfirmations: [], shiftPeriods: [], shiftRequests: [], shiftTablesReady: true, bonusRecords: [], bonusTableReady: true, leavePeriods: [], leavePeriodsReady: true, payrollItemOverrides: {}, payrollItemOverridesReady: true, shiftAssignments: [], shiftAssignmentReady: true, shiftImportLogs: [], shiftNameAliases: [], shiftChanges: [], weekendExemptions: [], weekendExemptionsReady: true, loginAttempts: [], settings: {} };
 
 // 管理者宛の通知メールの送信先（app_settings の key）
 const SETTING_ADMIN_NOTIFY_EMAIL = 'admin_notify_email';
@@ -2332,6 +2338,15 @@ const rowToShiftChange = (row) => ({
   changedAt: row.changed_at,
 });
 
+// 土日祝の欠勤を「数えない」と決めた記録（106番のSQL）
+const rowToWeekendExemption = (row) => ({
+  employeeId: row.employee_id,
+  date: row.date,
+  reason: row.reason || '',
+  decidedBy: row.decided_by,
+  decidedAt: row.decided_at,
+});
+
 const rowToLoginAttempt = (row) => ({
   id: row.id,
   username: row.username || '',
@@ -2447,6 +2462,7 @@ async function fetchAllData() {
     leaveGrantRes,
     leavePeriodRes,
     itemOverrideRes,
+    weekendExemptRes,
   ] = await Promise.all([
     // 個人情報（住所・生年月日・口座・賃金など）は本人とマスター管理者にしか
     // 返らない。管理者には null で返る。詳しくは supabase/71_employee_sensitive_fields.sql
@@ -2480,6 +2496,8 @@ async function fetchAllData() {
     supabase.from('employee_leave_periods').select('*').order('start_date', { ascending: false }),
     // 支給・控除項目のスタッフごとの上書き（88番のSQL。未実行でも画面は動きます）
     supabase.from('employee_payroll_item_overrides').select('*'),
+    // 土日祝の欠勤を「数えない」と決めた記録（106番のSQL。未実行でも画面は動きます）
+    supabase.from('weekend_absence_exemptions').select('*'),
   ]);
 
   for (const res of [employeesRes, recordsRes, correctionsRes, leaveRes, notifRes, payrollRes, auditRes, profileReqRes, groupLeaveRes, employeeAttendanceRes, announcementsRes, yearEndRes, commuteClaimsRes]) {
@@ -2507,6 +2525,10 @@ async function fetchAllData() {
   const shiftImportLogs = importLogRes?.error ? [] : (importLogRes?.data || []).map(rowToImportLog);
   const shiftNameAliases = aliasRes?.error ? [] : (aliasRes?.data || []).map(rowToShiftAlias);
   const shiftChanges = shiftChangeRes?.error ? [] : (shiftChangeRes?.data || []).map(rowToShiftChange);
+
+  // 土日祝の欠勤を「数えない」と決めた記録（106番のSQL）
+  const weekendExemptions = weekendExemptRes?.error ? [] : (weekendExemptRes?.data || []).map(rowToWeekendExemption);
+  const weekendExemptionsReady = !weekendExemptRes?.error;
 
   // 支給・控除項目のスタッフごとの上書き（SQL未実行でも画面が落ちないよう、エラー時は空扱い）
   const payrollItemOverrides = {};
@@ -2591,6 +2613,8 @@ async function fetchAllData() {
     shiftImportLogs,
     shiftNameAliases,
     shiftChanges,
+    weekendExemptions,
+    weekendExemptionsReady,
     loginAttempts,
     settings,
   };
@@ -4582,6 +4606,52 @@ function AttendanceApp() {
     await logAudit(session, '通知メールの送信先を変更', trimmed || '（未設定）');
     await refreshData();
     show('通知メールの送信先を保存しました', 'success');
+    return true;
+  };
+
+  // 土日祝の欠勤を「この日は数えない」と決める（管理者のみ・106番）。
+  // reason に null を渡すと取り消します。
+  const saveWeekendExemption = async (targetEmployeeId, dateStr, reason) => {
+    const name = data.accounts.find((a) => a.id === targetEmployeeId)?.name || '';
+    if (reason === null) {
+      const { error } = await supabase
+        .from('weekend_absence_exemptions')
+        .delete()
+        .eq('employee_id', targetEmployeeId)
+        .eq('date', dateStr);
+      if (error) {
+        console.error('土日祝の除外の取り消しに失敗しました', error);
+        show('取り消しに失敗しました', 'warn');
+        return false;
+      }
+      await logAudit(session, '土日祝の欠勤の除外を取り消し', `${name} ${dateStr}`);
+      await refreshData();
+      show(`${dateLabel(dateStr)}を欠勤に戻しました`, 'success');
+      return true;
+    }
+
+    const { error } = await supabase.from('weekend_absence_exemptions').upsert(
+      {
+        employee_id: targetEmployeeId,
+        date: dateStr,
+        reason,
+        decided_by: session.id,
+        decided_at: new Date().toISOString(),
+      },
+      { onConflict: 'employee_id,date' }
+    );
+    if (error) {
+      console.error('土日祝の除外の保存に失敗しました', error);
+      show('保存に失敗しました。106番のSQLがまだ実行されていない可能性があります', 'warn');
+      return false;
+    }
+    await logAudit(
+      session,
+      '土日祝の欠勤を数えないように設定',
+      `${name} ${dateStr}：${exemptionReasonLabel(reason)}`
+    );
+    await refreshData();
+    show(`${dateLabel(dateStr)}を欠勤に数えないようにしました`, 'success');
     return true;
   };
 
@@ -6874,6 +6944,8 @@ function AttendanceApp() {
                 leaveRequests={data.leaveRequests}
                 shiftAssignments={data.shiftAssignments}
                 shiftImportLogs={data.shiftImportLogs}
+                weekendExemptions={data.weekendExemptions}
+                onSaveWeekendExemption={saveWeekendExemption}
                 payrollItemOverrides={data.payrollItemOverrides}
                 settings={data.settings}
                 session={session}
@@ -7038,6 +7110,7 @@ function AttendanceApp() {
             onAdminUpdateAttendance={adminUpdateAttendance}
             onAdminUpdateAttendanceBatch={adminUpdateAttendanceBatch}
             onDeleteAttendance={adminDeleteAttendance}
+            onSaveWeekendExemption={saveWeekendExemption}
             onRefresh={refreshData}
             isDesktop={isDesktop}
           />
@@ -15951,6 +16024,8 @@ const HELP_ADMIN = [
       { q: '毎朝の打刻漏れのお知らせを使うには', a: '「スタッフ管理」→「管理者権限」を開き、「打刻漏れの朝のお知らせ」で設定します。①「この仕組みを使う」にチェックを入れます。②送る時刻を選びます。③始業から何分すぎたら知らせるかを選びます。④送り先のメールアドレスを入れます（複数ならカンマ区切り）。⑤「保存する」を押します。保存すると「毎朝◯◯ごろ、◯件の宛先に送ります」と出れば成功です。送り先は、個人情報の変更や年末調整のお知らせ（上の「通知メールの送信先」）とは別に設定できます。' },
       { q: '朝のお知らせは誰が対象になりますか', a: '確定シフトが「出勤」の日で、出勤打刻がまだの方です。シフトが「休み」「有給」の日と、退職された方は含みません。始業時刻から設定した分数（既定は15分）をすぎている方だけを挙げるので、まだ始業前の方は入りません。始業時刻は、スタッフごとに登録されている規定勤怠時間から取っています。確定シフトには時刻が入っていないためです。早番・遅番など複数のパターンを登録している方は、いちばん小さい番号のパターンの時刻で判定されます。' },
       { q: '朝のお知らせが届きません', a: '次の順にご確認ください。①「スタッフ管理」→「管理者権限」の「打刻漏れの朝のお知らせ」で、「この仕組みを使う」にチェックが入っているか。②送り先のメールアドレスが入っているか。③その日に出勤予定の方が全員打刻していれば、送られません（送る内容がないため）。④迷惑メールに入っていないか。それでも届かない場合は、定時実行の設定（Supabaseの104番のSQL）が済んでいない可能性があります。' },
+      { q: '当日欠勤して別の日に振り替えたときはどうしますか', a: '土日祝皆勤手当では、その日を「欠勤に数えない」ように設定できます。やり方は2つあります。①「勤怠」→「勤怠一覧」でその日を表示し、日付の下にある「欠勤に数えない」を押します。②「給与」→「給与計算」でその方の月を開き、「土日祝の出欠」の赤い「欠勤」のしるしを押します。どちらも理由を選ぶ画面が出ます（別の日に振り替えて出勤した／店舗都合の休み／会社の指示による休み／その他）。設定すると、しるしが琥珀色に変わり、その月の欠勤日数から外れます。理由は記録に残るので、あとから「なぜ手当が減らなかったのか」を確かめられます。なお、これは土日祝皆勤手当の計算だけに効きます。賃金そのもの（欠勤控除）には影響しません。' },
+      { q: '「欠勤に数えない」を取り消すには', a: 'もう一度同じボタンを押すと、画面の下に「取り消して、欠勤に戻す」が出ます。押すと元に戻ります。明細を発行したあとは変えられません。' },
       { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。なお、位置情報が取れなかった打刻では、本人が理由を選ばないと打刻が完了しません。その理由はお知らせとして届き、勤怠一覧でも確認できます。' },
       { q: '打刻した場所を確認するには', a: '「勤怠」→「勤怠一覧」で、出勤・退勤の時刻の下に小さな青いしるしが出ます。押すとGoogleマップが別のタブで開き、その打刻がどこで行われたかを見られます。月間ページでも同じように出ます。位置情報が記録されていない打刻は、本人が選んだ理由があれば琥珀色のしるしになり、しるしに触れると理由が出ます。理由の記録がない古い打刻は灰色のしるしです。幅の狭い画面では、しるしの代わりに理由（「電波が届かない」など）が文字で出ます。' },
       { q: '位置情報が取れなかった打刻の理由はどこで分かりますか', a: '3つの場所で分かります。①打刻された時点でお知らせが届きます（件名は「【位置情報なしの打刻】◯◯ - 出勤」のような形です）。②「勤怠」→「勤怠一覧」で、その打刻の琥珀色のしるしに触れると理由が出ます。③幅の狭い画面の勤怠一覧では、「打刻場所」の欄に理由が文字で出ます。理由は本人が選んだもので、あとから本人が書き換えることはできません。管理者は勤怠一覧から直せます。' },
@@ -21379,11 +21454,14 @@ function approvedLeaveOn(leaveRequests, employeeId, dateKey) {
 //   usedAbsent  … 画面で手入力した欠勤日数があればそちら
 //   workedDays  … その月に出勤した日または有給を取った日の日数（重複なし）
 function computeWeekendAttendance({
-  employee, year, month, records, leaveRequests, absentOverride = null,
+  employee, year, month, records, leaveRequests, absentOverride = null, exemptions = null,
 }) {
   const employeeId = employee?.id;
   const keys = monthDateKeys(year, month);
   const dayRecords = records || {};
+  // 管理者が「この日は数えない」と決めた日（106番）。
+  // 当日欠勤したあと別の日に振り替えて出勤した場合などに使います。
+  const exemptBy = exemptionMap(exemptions);
 
   // ---- その月の土日祝を全部並べ、1日ずつ状態をつける ----
   // 正社員は土日祝が必須出勤日のため、シフトは見ません。
@@ -21400,11 +21478,17 @@ function computeWeekendAttendance({
     }
     const leave = approvedLeaveOn(leaveRequests, employeeId, key);
     const worked = Boolean(computeMetrics(dayRecords[key]));
+    const exempt = exemptBy.get(`${employeeId}|${key}`) || null;
     let state = 'absent';
     if (worked) state = 'worked';
     else if (leave && leave.type === WEEKEND_BONUS_PAID_LEAVE_TYPE) state = 'paid';
     else if (leave) state = 'leave';   // 振休・代休・特別休暇。欠勤には数えません
-    return { key, state, target: true, holidayName, leaveType: leave ? leave.type : '' };
+    else if (exempt) state = 'excused'; // 管理者が「数えない」と決めた日
+    return {
+      key, state, target: true, holidayName,
+      leaveType: leave ? leave.type : '',
+      exemptReason: exempt ? exempt.reason : '',
+    };
   });
   const targetDays = weekendDays.filter((d) => d.target);
 
@@ -26516,13 +26600,184 @@ function PaidLeaveNote({ pay, employee, isPublished }) {
   );
 }
 
+// 勤怠一覧の行に出す「欠勤に数えない」のボタン（106番）。
+//
+// 土日祝で、出勤の打刻も承認済みの休暇もない日にだけ出ます。
+// 当日欠勤の連絡を受けた管理者が、その場で「振替出勤」などと
+// 記録できるようにするためです。
+function WeekendExemptButton({ row, onSave }) {
+  const [open, setOpen] = useState(false);
+  if (!onSave || !row?.canExempt) return null;
+  const set = Boolean(row.exemptReason);
+  const day = {
+    key: row.date,
+    state: set ? 'excused' : 'absent',
+    target: true,
+    exemptReason: row.exemptReason || '',
+  };
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        title={set
+          ? `土日祝皆勤手当では欠勤に数えません：${exemptionReasonLabel(row.exemptReason)}`
+          : '土日祝皆勤手当で、この日を欠勤に数えないようにできます'}
+        className={`mt-0.5 rounded-md px-1.5 py-0.5 text-[9.5px] font-bold whitespace-nowrap border ${
+          set
+            ? 'border-amber-300 bg-amber-50 text-amber-700'
+            : 'border-slate-200 text-slate-400 hover:border-amber-300 hover:text-amber-600'
+        }`}
+      >
+        {set ? `数えない・${exemptionShortLabel(row.exemptReason)}` : '欠勤に数えない'}
+      </button>
+      {open && (
+        <WeekendExemptModal
+          day={day}
+          label={dateLabel(row.date)}
+          onClose={() => setOpen(false)}
+          onSave={(dateStr, reason) => onSave(row.employeeId, dateStr, reason)}
+        />
+      )}
+    </>
+  );
+}
+
+// 土日祝1日ぶんのしるし。
+// 欠勤の日は押すと「この日は数えない」に変えられます（管理者のみ・明細を出す前だけ）。
+// 当日欠勤したあと別の日に振り替えて出勤した場合などに使います（106番）。
+function WeekendDayBadge({ day, label, stateLabel, isPublished, onExempt }) {
+  const [open, setOpen] = useState(false);
+  // 設定できるのは、欠勤の日と、すでに「数えない」にしてある日だけです。
+  // 出勤した日や休暇の日は、もともと欠勤に数えないため意味がありません。
+  const canSet = Boolean(onExempt) && !isPublished && day.target
+    && (day.state === 'absent' || day.state === 'excused');
+  const cls = day.state === 'absent' ? 'bg-rose-100 text-rose-700'
+    : !day.target ? 'bg-slate-100 text-slate-400'
+      : day.state === 'excused' ? 'bg-amber-100 text-amber-800'
+        : day.state === 'worked' ? 'bg-white/70'
+          : 'bg-teal-100 text-teal-800';
+  const reason = day.state === 'excused' ? exemptionReasonLabel(day.exemptReason) : '';
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={!canSet}
+        onClick={() => setOpen(true)}
+        title={reason ? `欠勤に数えません：${reason}` : (canSet ? '押すと「数えない」に変えられます' : '')}
+        className={`rounded-full px-2 py-0.5 text-[10.5px] font-bold ${cls} ${
+          canSet ? 'ring-offset-1 hover:ring-2 hover:ring-amber-400 cursor-pointer' : 'cursor-default'
+        }`}
+      >
+        {label} {day.state === 'excused' ? exemptionShortLabel(day.exemptReason) : stateLabel}
+      </button>
+      {open && (
+        <WeekendExemptModal
+          day={day}
+          label={label}
+          onClose={() => setOpen(false)}
+          onSave={onExempt}
+        />
+      )}
+    </>
+  );
+}
+
+// 「この日は欠勤に数えない」を決める画面。
+// 理由を必ず残すのは、あとから見たときに
+// なぜ手当が減らなかったのかが分かるようにするためです。
+function WeekendExemptModal({ day, label, onClose, onSave }) {
+  const already = day.state === 'excused';
+  const [code, setCode] = useState(null);
+  const [text, setText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const ready = isExemptionReady(code, text);
+
+  const run = async (reason) => {
+    setSaving(true);
+    await onSave(day.key, reason);
+    setSaving(false);
+    onClose();
+  };
+
+  return createPortal(
+    <div className="fixed inset-0 bg-black/40 flex items-end sm:items-center justify-center z-40 p-0 sm:p-4">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl w-full sm:max-w-sm max-h-[90vh] overflow-y-auto">
+        <div className="px-5 pt-5 pb-3 border-b border-slate-100">
+          <h3 className="font-bold text-[15px]">{label} を欠勤に数えない</h3>
+          <div className="mt-1 text-[11.5px] text-slate-500">
+            土日祝皆勤手当の計算から、この日を外します。賃金そのものには影響しません。
+          </div>
+        </div>
+
+        <div className="px-5 py-4 space-y-3">
+          {already && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11.5px] text-amber-800">
+              いまの理由：{exemptionReasonLabel(day.exemptReason) || '（記録なし）'}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {WEEKEND_EXEMPTION_REASONS.map((r) => (
+              <button
+                key={r.code}
+                onClick={() => setCode(r.code)}
+                className={`w-full py-2.5 px-3.5 rounded-lg border-2 text-left text-[13px] font-bold ${
+                  code === r.code ? 'border-amber-500 bg-amber-50 text-amber-700' : 'border-slate-200 text-slate-600'
+                }`}
+              >
+                {r.label}
+              </button>
+            ))}
+          </div>
+
+          {code === 'other' && (
+            <Field label="理由（必須）">
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                maxLength={EXEMPTION_MAX_TEXT}
+                placeholder="例）台風で店舗が臨時休業"
+                className="w-full border border-slate-200 rounded-lg px-3 py-2 text-[13px]"
+              />
+            </Field>
+          )}
+
+          <button
+            onClick={() => run(encodeExemptionReason(code, text))}
+            disabled={!ready || saving}
+            className="w-full py-3 rounded-lg bg-slate-950 disabled:bg-slate-200 text-white text-[14px] font-bold"
+          >
+            {saving ? '保存しています…' : already ? 'この理由に変える' : '欠勤に数えないようにする'}
+          </button>
+
+          {already && (
+            <button
+              onClick={() => run(null)}
+              disabled={saving}
+              className="w-full py-2 text-[12px] font-bold text-rose-600"
+            >
+              取り消して、欠勤に戻す
+            </button>
+          )}
+          <button onClick={onClose} disabled={saving} className="w-full py-2 text-[12px] text-slate-400">
+            やめる
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 // ---- 土日祝の出欠の内訳（給与計算の画面） ----
 // 対象日を1日ずつ出して、どの日を欠勤と数えたのかが分かるようにしています。
 // シフトや勤怠が実態と違うことがあるため、欠勤日数は画面で直せます。
 // 金額は「式で計算」が出すため、ここは数え方の根拠だけを見せます。
 // どの日が対象で、どの日を欠勤に数えたのかが分からないと、
 // 金額が合っているかを人が確かめられないためです。
-function WeekendBonusNote({ attendance, enabled = false, employee, override, onOverride, current, isPublished }) {
+function WeekendBonusNote({ attendance, enabled = false, employee, override, onOverride, current, isPublished, onExempt = null }) {
   if (!attendance) return null;
   // この手当を使わないグループでは、欠勤が無ければ出しません（画面を増やさないため）
   if (!enabled && attendance.absentCount === 0) return null;
@@ -26533,7 +26788,7 @@ function WeekendBonusNote({ attendance, enabled = false, employee, override, onO
     return `${m}/${day}(${d.holidayName ? '祝' : wd})`;
   };
   const stateLabel = {
-    worked: '出勤', paid: '有休', leave: '', absent: '欠勤',
+    worked: '出勤', paid: '有休', leave: '', absent: '欠勤', excused: '数えない',
     'before-hire': '入社前', 'after-resign': '退職後',
   };
   const tone = isPublished
@@ -26554,17 +26809,14 @@ function WeekendBonusNote({ attendance, enabled = false, employee, override, onO
       {attendance.weekendDays.length > 0 && (
         <div className="flex flex-wrap gap-1">
           {attendance.weekendDays.map((d) => (
-            <span
+            <WeekendDayBadge
               key={d.key}
-              className={`rounded-full px-2 py-0.5 text-[10.5px] font-bold ${
-                d.state === 'absent' ? 'bg-rose-100 text-rose-700'
-                  : !d.target ? 'bg-slate-100 text-slate-400'
-                    : d.state === 'worked' ? 'bg-white/70'
-                      : 'bg-teal-100 text-teal-800'
-              }`}
-            >
-              {dayLabel(d)} {d.state === 'leave' ? (d.leaveType || '休暇') : stateLabel[d.state]}
-            </span>
+              day={d}
+              label={dayLabel(d)}
+              stateLabel={d.state === 'leave' ? (d.leaveType || '休暇') : stateLabel[d.state]}
+              isPublished={isPublished}
+              onExempt={onExempt}
+            />
           ))}
         </div>
       )}
@@ -26613,6 +26865,15 @@ function WeekendBonusNote({ attendance, enabled = false, employee, override, onO
         出勤も有給もない日は欠勤です。振休・代休・特別休暇は欠勤に数えていません。
         遅刻・早退は数えていません（賃金規程に定めがないため）。違う場合は上の欄で直してください。
       </div>
+
+      {/* 日ごとに外せることの案内。当日欠勤して別の日に振り替えた場合などに使います */}
+      {!isPublished && (
+        <div className="text-[10.5px] opacity-80">
+          赤い「欠勤」のしるしを押すと、<b>その日だけを欠勤に数えない</b>ようにできます
+          （別の日に振り替えて出勤した、店舗都合の休みなど）。理由は記録に残ります。
+          勤怠一覧のその日の行からも同じことができます。
+        </div>
+      )}
     </div>
   );
 }
@@ -29755,7 +30016,7 @@ function PayrollSettingsTab({ settings, employeeAccounts = [], groupAttendanceSc
   );
 }
 
-function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], shiftAssignments = [], shiftImportLogs = [], settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
+function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], shiftAssignments = [], shiftImportLogs = [], weekendExemptions = [], onSaveWeekendExemption = null, settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
   const now = new Date();
   // 最初は誰も選びません。先頭の方が選ばれていると、
   // 別の方の明細を作ってしまう取り違えが起きるためです。
@@ -30012,6 +30273,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
     records: records[employeeId] || {},
     leaveRequests,
     absentOverride: weekendAbsentOverride === '' ? null : weekendAbsentOverride,
+    exemptions: weekendExemptions,
   }) : null;
 
   // ---- 勤怠から数えた有休日数と、欠勤かもしれない日 ----
@@ -30630,6 +30892,9 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
           onOverride={setWeekendAbsentOverride}
           current={paymentItems.find((it) => String(it.label).trim() === WEEKEND_BONUS_LABEL)?.amount ?? null}
           isPublished={isPublished}
+          onExempt={onSaveWeekendExemption
+            ? (dateStr, reason) => onSaveWeekendExemption(employeeId, dateStr, reason)
+            : null}
         />
         <PayrollItemsEditor title="支給項目" items={paymentItems} onChange={setPaymentItems} addLabel="支給項目を追加" />
         <SocialInsuranceNote
@@ -31023,7 +31288,7 @@ function AdminTopNav({ tab, setTab, attendanceCount = 0, correctionCount, leaveC
   );
 }
 
-function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAdminTab = null, onConsumeRequestedAdminTab, onDecide, onDecideLeave, onDecideCommute, onNotifyEmployee, onSaveShiftPeriod, onAddAccount, onImportStaff, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, onUpdateDates, onUpdateAdminAccess, onSaveAdminNotifyEmail, onSaveAttendanceAlert, onSaveGroupFormats, onSaveZtvRates, onSavePerfDeadline, onSaveShiftAlias, onDeleteShiftAlias, onAnnounceShift, onChangeLoginEmail, onDecideMonthlyConfirm, onCancelMonthlyConfirm, onSaveGroupLeave, onSaveEmployeeAttendance, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, onRefresh, isDesktop }) {
+function AdminView({ data, employeeAccounts, session, onSaveWeekendExemption, onNavigateTop, requestedAdminTab = null, onConsumeRequestedAdminTab, onDecide, onDecideLeave, onDecideCommute, onNotifyEmployee, onSaveShiftPeriod, onAddAccount, onImportStaff, onDeleteAccount, onResetPassword, onFetchMyNumber, onSaveMyNumber, onListMyNumbers, onDeleteMyNumber, onUpdateDates, onUpdateAdminAccess, onSaveAdminNotifyEmail, onSaveAttendanceAlert, onSaveGroupFormats, onSaveZtvRates, onSavePerfDeadline, onSaveShiftAlias, onDeleteShiftAlias, onAnnounceShift, onChangeLoginEmail, onDecideMonthlyConfirm, onCancelMonthlyConfirm, onSaveGroupLeave, onSaveEmployeeAttendance, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, onRefresh, isDesktop }) {
   const [tab, setTab] = useState('dashboard'); // dashboard | attendance | requests | leave | performance | accounts
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });
@@ -31464,7 +31729,7 @@ function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAd
       )}
 
       {tab === 'attendance' && (
-        <AttendanceAdminTab data={data} employeeAccounts={employeeAccounts} gpsAlerts={gpsAlerts} offShiftAlerts={offShiftAlerts} focus={attendanceFocus} onConsumeFocus={() => setAttendanceFocus(null)} onAdminUpdateAttendance={onAdminUpdateAttendance} onAdminUpdateAttendanceBatch={onAdminUpdateAttendanceBatch} onDeleteAttendance={onDeleteAttendance} isMasterAdmin={session?.role === 'master_admin'} isDesktop={isDesktop} />
+        <AttendanceAdminTab data={data} employeeAccounts={employeeAccounts} gpsAlerts={gpsAlerts} offShiftAlerts={offShiftAlerts} focus={attendanceFocus} onConsumeFocus={() => setAttendanceFocus(null)} onAdminUpdateAttendance={onAdminUpdateAttendance} onAdminUpdateAttendanceBatch={onAdminUpdateAttendanceBatch} onDeleteAttendance={onDeleteAttendance} onSaveWeekendExemption={onSaveWeekendExemption} isMasterAdmin={session?.role === 'master_admin'} isDesktop={isDesktop} />
       )}
 
       {tab === 'legacy' && (
@@ -31759,7 +32024,7 @@ function AdminView({ data, employeeAccounts, session, onNavigateTop, requestedAd
 
 
 
-function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAlerts = [], focus = null, onConsumeFocus, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, isMasterAdmin = false, isDesktop }) {
+function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAlerts = [], focus = null, onConsumeFocus, onAdminUpdateAttendance, onAdminUpdateAttendanceBatch, onDeleteAttendance, onSaveWeekendExemption = null, isMasterAdmin = false, isDesktop }) {
   const now = new Date();
   const [dateFilter, setDateFilter] = useState(todayKey());
   const [employeeFilter, setEmployeeFilter] = useState('all');
@@ -31879,10 +32144,22 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
     const recs = data.records[acc.id] || {};
     const record = recs[dateStr] || null;
     const metrics = computeMetrics(record);
+    // 土日祝で、出勤の打刻も承認済みの休暇もない日は、
+    // 管理者が「欠勤に数えない」と決められます（106番）
+    const dayExempt = (data.weekendExemptions || []).find(
+      (x) => x.employeeId === acc.id && x.date === dateStr
+    ) || null;
+    const exemptAllowed = canExempt({
+      isWeekendOrHoliday: isWeekendOrHoliday(dateStr),
+      hasClockIn: Boolean(record?.clockIn),
+      hasApprovedLeave: Boolean(approvedLeaveOn(data.leaveRequests, acc.id, dateStr)),
+    });
     rows.push({
       employeeId: acc.id,
       employeeName: acc.name,
       date: dateStr,
+      canExempt: exemptAllowed,
+      exemptReason: dayExempt ? dayExempt.reason : '',
       clockIn: record?.clockIn ? hhmm(new Date(record.clockIn)) : '',
       clockOut: record?.clockOut ? hhmm(new Date(record.clockOut)) : '',
       breakMin: record ? getRecordedBreakMinutes(record, record.clockOut ? new Date(record.clockOut) : new Date()) : 0,
@@ -32154,6 +32431,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                     <td className="px-2 py-2 whitespace-nowrap">
                       <div className="font-mono font-semibold text-slate-700">{r.dateShort}</div>
                       {r.shift && <div className="mt-0.5"><ShiftBadge shift={r.shift} compact /></div>}
+                      <WeekendExemptButton row={r} onSave={onSaveWeekendExemption} />
                     </td>
                     <td className="px-2 py-2">
                       <TimeInputWithClear value={e.clockIn} onChange={(v) => setField('clockIn', v)} className="w-[84px] border border-slate-200 rounded px-1 py-1 font-mono text-[11.5px]" label="出勤時刻を空にする" />
@@ -32235,6 +32513,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                   <div className="flex items-center gap-1.5">
                     <div className="font-mono text-[13px] font-semibold text-slate-700">{r.dateShort}</div>
                     <ShiftBadge shift={r.shift} />
+                    <WeekendExemptButton row={r} onSave={onSaveWeekendExemption} />
                   </div>
                   <div className="flex items-center gap-2">
                     {employeeFilter === 'all' && <div className="text-[12px] font-bold text-slate-600"><EmployeeLink id={r.employeeId} name={r.employeeName} /></div>}
