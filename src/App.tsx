@@ -29,6 +29,8 @@ import {
   ABSENCE_CAUTION_ITEMS, isAbsenceCautionItem, parseAbsenceItems,
   absenceAllowanceTotal, absenceBaseLabel,
 } from './absenceItems';
+// 割増基礎単価に入れられる手当の選び分け（式で計算する手当は入れられません）
+import { premiumCandidateGroups, premiumRiskyLabels } from './premiumBase';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
 // 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
 import {
@@ -22215,8 +22217,12 @@ function PremiumBaseSettings({ settings, actor, isMasterAdmin, onSaved }) {
   // 対象は「使う」にしている支給項目のうち、毎月決まって払うもの。
   // 残業手当・深夜手当・交通費精算などの自動計算は、それ自体が割増の結果か
   // 毎月変わるものなので基礎には入れません。
-  const candidates = payrollItemsOf(settings, 'payment')
-    .filter((x) => x.label !== '基本給' && x.source !== 'auto');
+  //
+  // 「式で計算」にした手当は、金額が月ごとに決まるため、いまの作りでは
+  // 基礎に足せません（premiumBaseAllowanceTotal は固定額だけを見ます）。
+  // 選べてしまうと「選んだのに増えない」ことに気づけないので、分けて出します。
+  const groups = premiumCandidateGroups(payrollItemsOf(settings, 'payment'), picked);
+  const candidates = groups.selectable;
 
   const toggle = (label) => {
     setError(''); setDone('');
@@ -22227,13 +22233,19 @@ function PremiumBaseSettings({ settings, actor, isMasterAdmin, onSaved }) {
     });
   };
 
-  // 外してよい手当に当てはまらないのに、基礎に入れていない項目
-  const risky = candidates.filter((x) => !picked.has(x.label) && !isPremiumBaseExcludable(x.label));
-  const count = picked.size;
+  // 外してよい手当に当てはまらないのに、基礎に入れていない項目。
+  // 式で計算する手当は、選んでも金額が足されないため「入っている」とは数えません。
+  const risky = premiumRiskyLabels(groups, picked, isPremiumBaseExcludable);
+  // 実際に金額が足される項目の数だけを出します（選んだだけの名前は数えません）
+  const count = candidates.filter((x) => picked.has(x.label)).length;
 
   const save = async () => {
     setError(''); setDone(''); setSaving(true);
-    const res = await savePremiumBaseItems(Array.from(picked), actor);
+    // 金額が足される項目だけを保存します。
+    // 一覧から消えた名前や式の手当を残しておくと、
+    // 「選んでいるのに増えない」状態が保存に残ってしまうためです。
+    const keep = candidates.filter((x) => picked.has(x.label)).map((x) => x.label);
+    const res = await savePremiumBaseItems(keep, actor);
     setSaving(false);
     if (!res.ok) { setError(`保存できませんでした。${res.message}`); return; }
     setDone('割増基礎単価に入れる項目を保存しました。これから作る給与明細に使われます。');
@@ -22315,8 +22327,31 @@ function PremiumBaseSettings({ settings, actor, isMasterAdmin, onSaved }) {
               <b className="block">基礎に入れていない手当があります。</b>
               下の{risky.length}項目は、法令で外してよい7つに当てはまりません。
               基礎に入れないと、残業手当・深夜手当が本来より少なくなります。
-              <div className="pt-1 font-mono">{risky.map((x) => x.label).join('／')}</div>
+              <div className="pt-1 font-mono">{risky.join('／')}</div>
               <span className="block pt-0.5">判断に迷う場合は社会保険労務士にご確認ください。</span>
+            </div>
+          )}
+
+          {groups.notSupported.length > 0 && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[10.5px] text-rose-900 leading-relaxed">
+              <b className="block">式で計算する手当は、いまは基礎に入れられません。</b>
+              金額が月ごとに決まるため、この画面では選べないようにしています。
+              <div className="pt-1 font-mono">{groups.notSupported.map((x) => x.label).join('／')}</div>
+              <span className="block pt-0.5">
+                これらを基礎に入れる必要がある場合は、作りを変える必要があります。
+                社会保険労務士にご確認のうえ、ご相談ください。
+              </span>
+            </div>
+          )}
+
+          {groups.ignored.length > 0 && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[10.5px] text-rose-900 leading-relaxed">
+              <b className="block">保存に残っているが、金額が足されていない名前があります。</b>
+              支給項目の一覧から消えたか、式で計算する手当に変わったものです。
+              <div className="pt-1 font-mono">{groups.ignored.join('／')}</div>
+              <span className="block pt-0.5">
+                下の「保存する」を押すと、この一覧から外れます。
+              </span>
             </div>
           )}
 
