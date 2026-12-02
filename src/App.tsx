@@ -14,6 +14,10 @@ import {
   leadingBlanks, usedDateKeys, cardDateLabel, cardRouteLabel,
   swipeDecision, cappedOffset,
 } from './commuteCards';
+// 給与計算の画面で、勤怠から有休日数と欠勤の候補を数えます
+import {
+  paidLeaveDaysInMonth, absentCandidateDays, dayListLabel, differsFromCounted,
+} from './payrollAttendance';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
 // 向こうのファイルをそのまま読み込んでいます（二重に書くと食い違うため）。
 import {
@@ -6867,6 +6871,7 @@ function AttendanceApp() {
                 groupAttendanceSchedules={data.groupLeaveSchedules}
                 employeeAttendanceSchedules={data.employeeAttendanceSchedules}
                 leaveRequests={data.leaveRequests}
+                shiftAssignments={data.shiftAssignments}
                 payrollItemOverrides={data.payrollItemOverrides}
                 settings={data.settings}
                 session={session}
@@ -21569,6 +21574,35 @@ function NightAndLateNote({ preview, lateDeduction, isPublished, premiumBasePart
 // 単価がどこから出たのか、いくら引くのかを必ず見せます。
 // 金額は自動で入れず、ボタンを押してもらう形にしています（手で直した額を勝手に
 // 書き換えないため。土日祝皆勤手当と同じ考え方です）。
+// 欠勤かもしれない日のお知らせ。
+//
+// 自動で欄に入れることはしません。
+// 「確定シフトが出勤なのに、打刻も休暇の申請もない日」を数えているので、
+// シフトの変更が反映されていない日や、直行直帰で打刻を忘れた日も混ざります。
+// 欠勤日数は給与から直接引かれるため、確認なしに入れるのは危険です。
+function AbsentCandidateNote({ days, typed, isPublished, onApply }) {
+  if (!days || days.length === 0) return null;
+  const alreadySame = !differsFromCounted(typed, days.length);
+  return (
+    <div className="rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2.5">
+      <div className="text-[12px] font-bold text-amber-800">
+        欠勤かもしれない日が{days.length}日あります
+      </div>
+      <div className="mt-0.5 text-[11.5px] text-amber-800">{dayListLabel(days)}</div>
+      <div className="mt-1 text-[10.5px] text-amber-700 leading-relaxed">
+        確定シフトが「出勤」なのに、出勤の打刻も休暇の申請もない日です。
+        シフトの変更が反映されていない日や、打刻を忘れた日も混ざっているため、
+        そのまま欠勤とはかぎりません。確認のうえ、上の「欠勤日数」に入れてください。
+      </div>
+      {!alreadySame && !isPublished && (
+        <button onClick={onApply} className="mt-1.5 text-[11px] font-bold text-amber-700 underline">
+          確認したので{days.length}日を入れる
+        </button>
+      )}
+    </div>
+  );
+}
+
 function AbsenceDeductionNote({ deduction, current, onApply, isPublished, wageType }) {
   // 時給制・日給制は働いた時間（日数）ぶんを払う形なので、欠勤控除そのものがありません
   if (!deduction || wageType !== 'monthly') return null;
@@ -29714,7 +29748,7 @@ function PayrollSettingsTab({ settings, employeeAccounts = [], groupAttendanceSc
   );
 }
 
-function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
+function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], shiftAssignments = [], settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
   const now = new Date();
   // 最初は誰も選びません。先頭の方が選ばれていると、
   // 別の方の明細を作ってしまう取り違えが起きるためです。
@@ -29972,6 +30006,34 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
     leaveRequests,
     absentOverride: weekendAbsentOverride === '' ? null : weekendAbsentOverride,
   }) : null;
+
+  // ---- 勤怠から数えた有休日数と、欠勤かもしれない日 ----
+  // 有休は、承認済みの申請がそのまま使えるので、入力欄に初めから入れます。
+  // 欠勤は、シフトが実態と違うことがあるため欄には入れず、お知らせだけにします。
+  // 欠勤日数は給与から直接引かれるので、
+  // 間違った自動計算が給与の誤りに直行しないようにしています。
+  const payrollMonthKeys = useMemo(() => monthDateKeys(year, month), [year, month]);
+  const countedPaidLeaveDays = useMemo(
+    () => (employee
+      ? paidLeaveDaysInMonth(leaveRequests, employeeId, payrollMonthKeys, employee.hireDate, employee.resignationDate)
+      : 0),
+    [employee, leaveRequests, employeeId, payrollMonthKeys]
+  );
+  const absentCandidates = useMemo(
+    () => (employee
+      ? absentCandidateDays({
+        shifts: shiftAssignments,
+        records: records[employeeId] || {},
+        leaveRequests,
+        employeeId,
+        monthKeys: payrollMonthKeys,
+        hireDate: employee.hireDate,
+        resignationDate: employee.resignationDate,
+        maxDateKey: todayKey(),
+      })
+      : []),
+    [employee, shiftAssignments, records, leaveRequests, employeeId, payrollMonthKeys]
+  );
   // この方の給与規定グループで、土日祝皆勤手当を「使う」にしているか
   const weekendBonusEnabled = employee
     ? payrollItemsForEmployee(settings, 'payment', employee, {}, payrollItemOverrides[employee?.id]).some((x) => x.label === WEEKEND_BONUS_LABEL)
@@ -30122,7 +30184,9 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
     setPaymentItems(existing?.paymentItems || built.paymentItems);
     setDeductionItems(existing?.deductionItems || built.deductionItems);
     setAbsentDays(String(existing?.attendanceExtra?.absentDays ?? 0));
-    setPaidLeaveDays(String(existing?.attendanceExtra?.paidLeaveDays ?? 0));
+    // 有休日数は、まだ明細を保存していない月だけ、勤怠から数えた値を入れます。
+    // すでに保存してある月は、手で直した値が消えないよう、そのまま出します。
+    setPaidLeaveDays(String(existing?.attendanceExtra?.paidLeaveDays ?? countedPaidLeaveDays));
     setPaidLeaveHours(String(existing?.attendanceExtra?.paidLeaveHours ?? 0));
     // 土日祝皆勤の欠勤日数の上書き。保存されていなければ空（＝自動で数えた値を使う）
     const savedOverride = existing?.attendanceExtra?.weekendAbsentOverride;
@@ -30479,11 +30543,29 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
           </Field>
           <Field label="有休日数">
             <input type="number" step="0.5" value={paidLeaveDays} onChange={(e) => setPaidLeaveDays(e.target.value)} className="w-full border border-slate-200 rounded-lg px-3 py-2 font-mono text-[13px] bg-white" />
+            <div className="mt-1 text-[10.5px] text-slate-400">
+              申請から数えた値：{countedPaidLeaveDays}日
+              {differsFromCounted(paidLeaveDays, countedPaidLeaveDays) && !isPublished && (
+                <button
+                  onClick={() => setPaidLeaveDays(String(countedPaidLeaveDays))}
+                  className="ml-1.5 font-bold text-amber-600 underline"
+                >
+                  この値にする
+                </button>
+              )}
+            </div>
           </Field>
           <Field label="有休時間">
             <input type="number" step="0.5" value={paidLeaveHours} onChange={(e) => setPaidLeaveHours(e.target.value)} className="w-full border border-slate-200 rounded-lg px-3 py-2 font-mono text-[13px] bg-white" />
+            <div className="mt-1 text-[10.5px] text-slate-400">時間単位の有休は手入力です</div>
           </Field>
         </div>
+        <AbsentCandidateNote
+          days={absentCandidates}
+          typed={absentDays}
+          isPublished={isPublished}
+          onApply={() => setAbsentDays(String(absentCandidates.length))}
+        />
         <PaidLeaveNote pay={paidLeavePay} employee={employee} isPublished={isPublished} />
         <FormulaErrorNote paymentItems={paymentItems} deductionItems={deductionItems} isPublished={isPublished} />
         <NightAndLateNote preview={preview} lateDeduction={lateDeduction} isPublished={isPublished} premiumBaseParts={premiumBase.parts} exemptMinutes={monthly.unworkedExemptMin} />
