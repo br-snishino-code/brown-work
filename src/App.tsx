@@ -340,7 +340,11 @@ function EmployeeLink({ id, name, className = '' }) {
 }
 
 // ---- アカウント招待 ----
-const APP_LOGIN_URL = 'https://brown-work.vercel.app';
+// お知らせメールに載せるログインURL。
+// 2026年12月2日に独自ドメインへ切り替えました（旧 brown-work.vercel.app）。
+// 独自ドメインにしておくと、配信先を Vercel から別のところへ移しても
+// ここを直す必要がなく、スタッフへの案内も要りません。
+const APP_LOGIN_URL = 'https://work.brownkyoto.com';
 
 // 仮パスワードの自動生成（紛らわしい文字 O/0/I/l/1 は使わない）
 //
