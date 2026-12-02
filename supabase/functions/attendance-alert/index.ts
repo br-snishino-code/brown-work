@@ -28,7 +28,7 @@ import nodemailer from 'npm:nodemailer@6.9.14';
 import { createClient } from 'jsr:@supabase/supabase-js@2';
 import {
   parseAlertSettings, jstNow, toMinutes, resolveStartTime,
-  splitByStartTime, buildAlertMail, jstDateLabel,
+  splitByStartTime, buildAlertMail, jstDateLabel, lastShiftImportAt,
   type MissingCandidate, type SchedulePatternRow,
 } from './logic.ts';
 
@@ -244,7 +244,15 @@ Deno.serve(async (req) => {
   }
 
   // ---- メールを1通にまとめて送る ----
-  const { subject, text } = buildAlertMail(now.dateKey, due, conf.graceMinutes);
+  // この月のシフトをいつ取り込んだか。古いシフトで数えていないか
+  // 受け取った人が分かるよう、メールに添えます
+  const { data: importLogs } = await db
+    .from('shift_import_logs')
+    .select('target_month, imported_at')
+    .eq('target_month', now.dateKey.slice(0, 7));
+  const shiftImportedAt = lastShiftImportAt(importLogs, now.dateKey.slice(0, 7));
+
+  const { subject, text } = buildAlertMail(now.dateKey, due, conf.graceMinutes, shiftImportedAt);
   const host = Deno.env.get('SMTP_HOST');
   const port = Number(Deno.env.get('SMTP_PORT') || '465');
   const user = Deno.env.get('SMTP_USER');

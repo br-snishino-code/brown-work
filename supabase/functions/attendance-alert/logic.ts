@@ -192,6 +192,7 @@ export function buildAlertMail(
   dateKey: string,
   due: MissingCandidate[],
   graceMinutes: number,
+  shiftImportedAt: unknown = null,
 ): { subject: string; text: string } {
   const label = jstDateLabel(dateKey);
   const subject = `【出勤打刻の漏れ】${label} ${due.length}名`;
@@ -213,6 +214,9 @@ export function buildAlertMail(
     'Brown Work を開き、「勤怠」→「勤怠一覧」で本日の日付をご覧ください。',
     '打刻が遅れているだけの場合もあるため、ご本人に確認をお願いします。',
     '',
+    '［このシフトについて］',
+    shiftImportNote(shiftImportedAt, Date.now()),
+    '',
     '［始業時刻について］',
     '取り込んでいる確定シフトには時刻が入っていないため、',
     'スタッフごとに登録されている規定勤怠時間の始業時刻で判定しています。',
@@ -225,4 +229,82 @@ export function buildAlertMail(
   ].join('\n');
 
   return { subject, text };
+}
+
+// ============================================================
+// シフトをいつ取り込んだか
+// ============================================================
+//
+// 【なぜ要るか】
+//   確定シフトは、スプレッドシートで「確定シフトを送る」を押したときだけ
+//   Brown Work に入ります。自動では送られません。
+//   そのため、月の途中でシフトを変えても、送り直していなければ
+//   古い内容のまま残ります。
+//
+//   「出勤なのに打刻がない日」を数えるときは、このシフトを見ているので、
+//   古いままだと実態と食い違います。いつ取り込んだものかを添えて、
+//   送り直すきっかけにしてもらいます。
+
+export type ImportLogLike = {
+  targetMonth?: unknown;
+  target_month?: unknown;
+  importedAt?: unknown;
+  imported_at?: unknown;
+};
+
+const monthOf = (log: ImportLogLike) => String(log?.targetMonth ?? log?.target_month ?? '').trim();
+const atOf = (log: ImportLogLike) => String(log?.importedAt ?? log?.imported_at ?? '').trim();
+
+/** その月のシフトを最後に取り込んだ日時。まだなら null */
+export function lastShiftImportAt(
+  logs: ImportLogLike[] | null | undefined,
+  targetMonth: unknown,
+): string | null {
+  const key = String(targetMonth ?? '').trim();
+  if (!key) return null;
+  let newest = '';
+  (logs || []).forEach((log) => {
+    if (monthOf(log) !== key) return;
+    const at = atOf(log);
+    if (at && at > newest) newest = at;
+  });
+  return newest || null;
+}
+
+/** 「11月10日 14:30」の形（日本時間） */
+export function importedAtLabel(iso: unknown): string {
+  const raw = String(iso ?? '').trim();
+  if (!raw) return '';
+  const t = Date.parse(raw);
+  if (Number.isNaN(t)) return '';
+  const d = new Date(t + 9 * 60 * 60 * 1000);
+  const mm = d.getUTCMonth() + 1;
+  const dd = d.getUTCDate();
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mi = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${mm}月${dd}日 ${hh}:${mi}`;
+}
+
+/** 取り込みから何日たったか。分からなければ null */
+export function daysSinceImport(iso: unknown, nowMs: number): number | null {
+  const raw = String(iso ?? '').trim();
+  if (!raw) return null;
+  const t = Date.parse(raw);
+  if (Number.isNaN(t)) return null;
+  const diff = Number(nowMs) - t;
+  if (!Number.isFinite(diff) || diff < 0) return 0;
+  return Math.floor(diff / (24 * 60 * 60 * 1000));
+}
+
+/** 画面やメールに添える一文 */
+export function shiftImportNote(iso: unknown, nowMs: number): string {
+  const label = importedAtLabel(iso);
+  if (!label) {
+    return 'この月の確定シフトは、まだ取り込まれていません。'
+      + 'スプレッドシートの「確定シフトを送る」からお送りください。';
+  }
+  const days = daysSinceImport(iso, nowMs);
+  const ago = days != null && days >= 1 ? `（${days}日前）` : '';
+  return `このシフトは${label}${ago}に取り込んだものです。`
+    + 'そのあと変更があった場合は、スプレッドシートから送り直してください。';
 }

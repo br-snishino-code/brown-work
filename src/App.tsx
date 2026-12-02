@@ -23,6 +23,7 @@ import {
 import {
   parseAlertSettings, splitEmails,
   DEFAULT_ALERT_TIME, DEFAULT_GRACE_MINUTES,
+  lastShiftImportAt, shiftImportNote,
 } from '../supabase/functions/attendance-alert/logic';
 import {
   OFFICE_INFO_DEFAULTS, OFFICE_FIELD_LABELS, OFFICE_REQUIRED_NENKIN, OFFICE_REQUIRED_HW,
@@ -6872,6 +6873,7 @@ function AttendanceApp() {
                 employeeAttendanceSchedules={data.employeeAttendanceSchedules}
                 leaveRequests={data.leaveRequests}
                 shiftAssignments={data.shiftAssignments}
+                shiftImportLogs={data.shiftImportLogs}
                 payrollItemOverrides={data.payrollItemOverrides}
                 settings={data.settings}
                 session={session}
@@ -21580,7 +21582,7 @@ function NightAndLateNote({ preview, lateDeduction, isPublished, premiumBasePart
 // 「確定シフトが出勤なのに、打刻も休暇の申請もない日」を数えているので、
 // シフトの変更が反映されていない日や、直行直帰で打刻を忘れた日も混ざります。
 // 欠勤日数は給与から直接引かれるため、確認なしに入れるのは危険です。
-function AbsentCandidateNote({ days, typed, isPublished, onApply }) {
+function AbsentCandidateNote({ days, typed, isPublished, importedAt = null, onApply }) {
   if (!days || days.length === 0) return null;
   const alreadySame = !differsFromCounted(typed, days.length);
   return (
@@ -21593,6 +21595,11 @@ function AbsentCandidateNote({ days, typed, isPublished, onApply }) {
         確定シフトが「出勤」なのに、出勤の打刻も休暇の申請もない日です。
         シフトの変更が反映されていない日や、打刻を忘れた日も混ざっているため、
         そのまま欠勤とはかぎりません。確認のうえ、上の「欠勤日数」に入れてください。
+      </div>
+      {/* いつのシフトで数えたのかを添えます。確定シフトは手で送らないと
+          入らないため、古いまま判定していることに気づけるようにします */}
+      <div className="mt-1 text-[10.5px] text-amber-600 leading-relaxed">
+        ※ {shiftImportNote(importedAt, Date.now())}
       </div>
       {!alreadySame && !isPublished && (
         <button onClick={onApply} className="mt-1.5 text-[11px] font-bold text-amber-700 underline">
@@ -29748,7 +29755,7 @@ function PayrollSettingsTab({ settings, employeeAccounts = [], groupAttendanceSc
   );
 }
 
-function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], shiftAssignments = [], settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
+function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExpenseClaims = [], monthlyConfirmations = [], groupAttendanceSchedules = {}, employeeAttendanceSchedules = {}, leaveRequests = [], shiftAssignments = [], shiftImportLogs = [], settings = {}, payrollItemOverrides = {}, session = null, onSaveDraft, onPublish, onUnpublish, onRefresh, isMasterAdmin = false, isDesktop }) {
   const now = new Date();
   // 最初は誰も選びません。先頭の方が選ばれていると、
   // 別の方の明細を作ってしまう取り違えが起きるためです。
@@ -30033,6 +30040,13 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
       })
       : []),
     [employee, shiftAssignments, records, leaveRequests, employeeId, payrollMonthKeys]
+  );
+  // この月のシフトを最後に取り込んだのはいつか。
+  // 確定シフトは手で送らないと入らないため、古いまま判定していないかを
+  // 管理者がその場で見分けられるようにします。
+  const shiftImportedAt = useMemo(
+    () => lastShiftImportAt(shiftImportLogs, `${year}-${String(month).padStart(2, '0')}`),
+    [shiftImportLogs, year, month]
   );
   // この方の給与規定グループで、土日祝皆勤手当を「使う」にしているか
   const weekendBonusEnabled = employee
@@ -30564,6 +30578,7 @@ function PayrollAdminTab({ employeeAccounts, records, payrollRecords, commuteExp
           days={absentCandidates}
           typed={absentDays}
           isPublished={isPublished}
+          importedAt={shiftImportedAt}
           onApply={() => setAbsentDays(String(absentCandidates.length))}
         />
         <PaidLeaveNote pay={paidLeavePay} employee={employee} isPublished={isPublished} />
