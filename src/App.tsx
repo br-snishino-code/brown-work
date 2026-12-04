@@ -31,6 +31,8 @@ import {
 } from './absenceItems';
 // 1日ごとの休日区分・休暇区分・遅早区分
 import { dayKinds } from './attendanceKinds';
+// 1日ごとの概算給与（時給制の方だけ）
+import { dailyEstimate, dailyEstimateLabel, sumDailyEstimates } from './dailyEstimate';
 // 割増基礎単価に入れられる手当の選び分け（式で計算する手当は入れられません）
 import { premiumCandidateGroups, premiumRiskyLabels } from './premiumBase';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
@@ -6680,6 +6682,8 @@ function AttendanceApp() {
                 isDesktop={isDesktop}
                 /* 休日区分・休暇区分・法定休日労働を出すために渡しています */
                 settings={data.settings}
+                /* 概算給与（賃金の情報）はマスター管理者だけに出します */
+                isMasterAdmin={session.role === 'master_admin'}
                 leaveRequests={data.leaveRequests}
                 shiftRequests={data.shiftRequests}
                 shiftAssignments={data.shiftAssignments}
@@ -15443,6 +15447,8 @@ function WageLedgerTab({ employeeAccounts, records, payrollRecords = [], setting
 function AttendanceLedgerTab({
   employeeAccounts, records, isDesktop, settings = {},
   leaveRequests = [], shiftRequests = [], shiftAssignments = [],
+  // 概算給与は賃金の情報です。管理者には見せず、マスター管理者だけに出します
+  isMasterAdmin = false,
 }) {
   const now = new Date();
   // 勤怠は月末締めのため、既定は前月分
@@ -15517,10 +15523,20 @@ function AttendanceLedgerTab({
         ? (kinds.holiday ? `${kinds.holiday}・法定休日労働` : '法定休日労働')
         : kinds.holiday;
 
+      // 1日ごとの概算給与（時給制の方だけ）
+      const estimate = dailyEstimate({
+        wageType: account?.wageType,
+        hourlyWage: account?.hourlyWage,
+        workedMinutes: m ? m.workedMin : 0,
+        overtimeMinutes: m ? m.overtimeMin : 0,
+        nightMinutes: m ? computeNightMinutes(r) : 0,
+      });
+
       out.push({
         day: d,
         weekday: WEEKDAY_JA[weekdayNum],
         holidayKind: holidayLabel,
+        estimate,
         leaveKind: kinds.leave,
         lateEarlyKind: kinds.lateEarly,
         clockIn: r?.clockIn ? hhmm(new Date(r.clockIn)) : '',
@@ -15548,6 +15564,9 @@ function AttendanceLedgerTab({
       },
       { days: 0, workedMin: 0, overtimeMin: 0, nightMin: 0 }
     );
+
+  // 概算給与の月の合計。時給制でない方は null（空欄）になります
+  const estimateTotalOf = (days) => sumDailyEstimates(days.map((d) => d.estimate));
 
   const preview = selected.map((a) => ({ account: a, summary: summaryOf(buildDays(a.id)) }));
   const noData = preview.every((p) => p.summary.days === 0);
@@ -15616,13 +15635,16 @@ function AttendanceLedgerTab({
     const used = new Set(['この帳簿について', '月次集計']);
     preview.forEach(({ account, summary }) => {
       const days = buildDays(account.id);
+      // 概算給与の月の合計（時給制でない方は null＝空欄）
+      summary = { ...summary, estimateTotal: estimateTotalOf(days) };
       const aoa = [
         ['出勤簿'],
         ['氏名', account.name, '', 'スタッフコード', account.staffNumber || ''],
         ['対象期間', period],
         ['所定労働時間', '1日8時間・休憩60分'],
         [],
-        ['日', '曜日', '休日区分', '休暇区分', '遅早区分', '始業', '終業', '休憩(分)', '労働時間', '所定外', '深夜', '備考'],
+        ['日', '曜日', '休日区分', '休暇区分', '遅早区分', '始業', '終業', '休憩(分)', '労働時間', '所定外', '深夜',
+          ...(isMasterAdmin ? ['概算給与'] : []), '備考'],
         ...days.map((d) => [
           d.day,
           d.weekday,
@@ -15635,20 +15657,33 @@ function AttendanceLedgerTab({
           d.worked ? minutesToHHMM(d.workedMin) : '',
           d.worked ? minutesToHHMM(d.overtimeMin) : '',
           d.worked ? minutesToHHMM(d.nightMin) : '',
+          ...(isMasterAdmin ? [dailyEstimateLabel(d.estimate)] : []),
           d.note,
         ]),
         [],
-        ['合計', '', '', '', '', '', '', '', minutesToHHMM(summary.workedMin), minutesToHHMM(summary.overtimeMin), minutesToHHMM(summary.nightMin), `出勤 ${summary.days}日`],
+        ['合計', '', '', '', '', '', '', '',
+          minutesToHHMM(summary.workedMin), minutesToHHMM(summary.overtimeMin), minutesToHHMM(summary.nightMin),
+          ...(isMasterAdmin
+            ? [summary.estimateTotal == null ? '' : `${summary.estimateTotal.toLocaleString('ja-JP')}円`]
+            : []),
+          `出勤 ${summary.days}日`],
         [],
         ['※ 休日区分は、シフトが休みの日を「公休」、国民の祝日を「祝日」、土日を「土」「日」と書いています。'],
         ['　 「法定休日労働」は、設定した法定休日の決め方にもとづく判定です。勤怠一覧の画面と同じ判定を使っています。'],
         ['　 法定休日の決め方が未設定のときは、この表示は出ません。'],
         ['※ 休暇区分の「欠勤？」は、シフトが出勤なのに打刻も休暇申請も無い日です。欠勤と決まったものではありません。'],
+        ...(isMasterAdmin ? [
+          ['※ 概算給与は時給制の方だけに出しています。月給制・日給制は1日あたりの出し方が決まってから足します。'],
+          ['　 中身は「所定内の時間×時給」「残業の時間×時給×1.25」「深夜の時間×時給×0.25」です。'],
+          ['　 手当・交通費・控除・みなし残業は入っていません。給与明細の金額とは一致しませんので、目安としてお使いください。'],
+          ['　 この列は賃金の情報のため、マスター管理者が出力したときだけ入ります。'],
+        ] : []),
       ];
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       ws['!cols'] = [
         { wch: 4 }, { wch: 5 }, { wch: 11 }, { wch: 13 }, { wch: 15 },
-        { wch: 7 }, { wch: 7 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 8 }, { wch: 34 },
+        { wch: 7 }, { wch: 7 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 8 },
+        ...(isMasterAdmin ? [{ wch: 11 }] : []), { wch: 34 },
       ];
       XLSX.utils.book_append_sheet(wb, ws, toSheetName(account.name, used));
     });
@@ -32958,6 +32993,17 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
           const found = shiftForDate(data.shiftRequests, employeeId, dateStr, data.shiftAssignments);
           return found?.confirmed ? found : null;
         })(),
+        // 1日ごとの概算給与（時給制の方だけ。画面に出すのはマスター管理者のみ）
+        estimate: (() => {
+          const acc = (data.accounts || []).find((a) => a.id === employeeId) || null;
+          return dailyEstimate({
+            wageType: acc?.wageType,
+            hourlyWage: acc?.hourlyWage,
+            workedMinutes: metrics?.workedMin ?? 0,
+            overtimeMinutes: metrics?.overtimeMin ?? 0,
+            nightMinutes: record ? computeNightMinutes(record) : 0,
+          });
+        })(),
         // 休日区分・休暇区分・遅早区分（出勤簿のExcelと同じ判定を使っています）
         kinds: (() => {
           const found = shiftForDate(data.shiftRequests, employeeId, dateStr, data.shiftAssignments);
@@ -33181,7 +33227,10 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
             <table className="w-full min-w-[880px] text-[12.5px]">
               <thead>
                 <tr className="text-left text-[10.5px] text-slate-400 border-b border-slate-100">
-                  {['日付', '区分', '出勤', '退勤', '休憩(分)', '実働', '残業', '遅刻・早退', '状態', '承認', ...(isMasterAdmin ? ['削除'] : [])].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}
+                  {['日付', '区分', '出勤', '退勤', '休憩(分)', '実働', '残業', '遅刻・早退',
+                    /* 概算給与は賃金の情報のため、マスター管理者だけに出します */
+                    ...(isMasterAdmin ? ['概算給与'] : []),
+                    '状態', '承認', ...(isMasterAdmin ? ['削除'] : [])].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}
                 </tr>
               </thead>
               <tbody>
@@ -33252,6 +33301,17 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                           <div className="text-[9.5px] text-slate-400 font-mono">所定 {r.scheduledStart}〜{r.scheduledEnd}</div>
                         )}
                       </td>
+                      {/* 概算給与。賃金の情報のためマスター管理者だけに出します。
+                          時給制の方だけ金額が入り、それ以外は理由を小さく出します */}
+                      {isMasterAdmin && (
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          {r.estimate?.total != null ? (
+                            <div className="font-mono text-slate-700">{dailyEstimateLabel(r.estimate)}</div>
+                          ) : (
+                            <div className="text-[9.5px] text-slate-300">{r.estimate?.reason || '-'}</div>
+                          )}
+                        </td>
+                      )}
                       <td className="px-3 py-2 whitespace-nowrap">
                         {r.status}
                         {r.clockInPayDeduction && r.clockInPayDeductionNote && <div className="text-[9.5px] text-rose-500">出勤メモ：{r.clockInPayDeductionNote}</div>}
