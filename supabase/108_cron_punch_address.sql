@@ -67,7 +67,12 @@ begin
         'Authorization', %L,
         'x-api-key',     %L
       ),
-      body    := '{"mode":"fill","limit":200}'::jsonb
+      body    := '{"mode":"fill","limit":200}'::jsonb,
+      -- 待ち時間の上限。既定は5秒ですが、まとめて変換すると
+      -- 国土地理院への問い合わせに1件あたり0.25秒以上かかるため足りません。
+      -- 打ち切られても変換そのものは最後まで動きますが、
+      -- 結果が記録に残らず、うまくいったか確かめられなくなります。
+      timeout_milliseconds := 120000
     );
     $cmd$,
     v_url || '/functions/v1/punch-address',
@@ -100,6 +105,8 @@ limit 5;
 --    200 … 正常。「住所を入れた打刻」の件数が入っています
 --    401 … 合言葉かJWTの問題
 --    502 … 国土地理院につながらなかった
+--    空欄 … まだ終わっていないか、待ち時間を超えました。
+--           超えた場合も変換は動いているので、下の④で件数を確かめてください
 select created as "時刻", status_code as "状態", content as "返事"
 from net._http_response
 order by created desc
