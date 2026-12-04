@@ -29,6 +29,8 @@ import {
   ABSENCE_CAUTION_ITEMS, isAbsenceCautionItem, parseAbsenceItems,
   absenceAllowanceTotal, absenceBaseLabel,
 } from './absenceItems';
+// 1日ごとの休日区分・休暇区分・遅早区分
+import { dayKinds } from './attendanceKinds';
 // 割増基礎単価に入れられる手当の選び分け（式で計算する手当は入れられません）
 import { premiumCandidateGroups, premiumRiskyLabels } from './premiumBase';
 // 毎朝の打刻漏れのお知らせ。設定の読み方を Edge Function と同じものにするため、
@@ -6676,6 +6678,11 @@ function AttendanceApp() {
                 employeeAccounts={employeeAccounts}
                 records={data.records}
                 isDesktop={isDesktop}
+                /* 休日区分・休暇区分・法定休日労働を出すために渡しています */
+                settings={data.settings}
+                leaveRequests={data.leaveRequests}
+                shiftRequests={data.shiftRequests}
+                shiftAssignments={data.shiftAssignments}
               />
             )}
             {/* 賃金台帳には賃金の額が載るため、マスター管理者だけに出します */}
@@ -15433,7 +15440,10 @@ function WageLedgerTab({ employeeAccounts, records, payrollRecords = [], setting
   );
 }
 
-function AttendanceLedgerTab({ employeeAccounts, records, isDesktop }) {
+function AttendanceLedgerTab({
+  employeeAccounts, records, isDesktop, settings = {},
+  leaveRequests = [], shiftRequests = [], shiftAssignments = [],
+}) {
   const now = new Date();
   // 勤怠は月末締めのため、既定は前月分
   const defaultTarget = new Date(now.getFullYear(), now.getMonth() - 1, 1);
@@ -15460,6 +15470,20 @@ function AttendanceLedgerTab({ employeeAccounts, records, isDesktop }) {
   // 1人分の日ごとの行を作る。打刻が無い日も1日ずつ並べる
   const buildDays = (employeeId) => {
     const mine = records[employeeId] || {};
+    // 法定休日労働に当たる日。勤怠一覧の画面と同じ決め方を使い、
+    // 画面とExcelで食い違わないようにしています。
+    const account = (employeeAccounts || []).find((a) => a.id === employeeId) || null;
+    const statutory = statutoryHolidayWorkDays({
+      rule: statutoryRuleFor(settings, account),
+      year,
+      month,
+      hasWork: (k) => !!mine[k]?.clockIn,
+      shiftOf: (k) => {
+        const found = shiftForDate(shiftRequests, employeeId, k, shiftAssignments);
+        return found?.confirmed ? found : null;
+      },
+    });
+    const statutoryDates = new Set(statutory.dates);
     const out = [];
     for (let d = 1; d <= lastDay; d += 1) {
       const key = `${year}-${pad(month)}-${pad(d)}`;
@@ -15472,9 +15496,33 @@ function AttendanceLedgerTab({ employeeAccounts, records, isDesktop }) {
       if (outLabel) notes.push(`退勤：${outLabel}`);
       if (r?.breakMinutesOverride != null) notes.push(`休憩を${r.breakMinutesOverride}分に調整`);
       if (r?.clockIn && !r.clockOut) notes.push('退勤打刻なし');
+
+      // 休日区分・休暇区分・遅早区分（src/attendanceKinds.ts）
+      const weekdayNum = new Date(year, month - 1, d).getDay();
+      const shift = shiftForDate(shiftRequests, employeeId, key, shiftAssignments);
+      const kinds = dayKinds({
+        weekday: weekdayNum,
+        holidayName: getHolidayName(key),
+        shift,
+        leave: approvedLeaveOn(leaveRequests, employeeId, key),
+        hasClockIn: Boolean(r?.clockIn),
+        scheduledWork: shift?.kind === 'ok',
+        clockInStatus: r?.clockInStatus,
+        clockOutStatus: r?.clockOutStatus,
+      });
+      const holidayName = getHolidayName(key);
+      if (holidayName) notes.push(holidayName);
+      // その日の労働が法定休日労働に当たるときは、休日区分に添えます
+      const holidayLabel = statutoryDates.has(key)
+        ? (kinds.holiday ? `${kinds.holiday}・法定休日労働` : '法定休日労働')
+        : kinds.holiday;
+
       out.push({
         day: d,
-        weekday: WEEKDAY_JA[new Date(year, month - 1, d).getDay()],
+        weekday: WEEKDAY_JA[weekdayNum],
+        holidayKind: holidayLabel,
+        leaveKind: kinds.leave,
+        lateEarlyKind: kinds.lateEarly,
         clockIn: r?.clockIn ? hhmm(new Date(r.clockIn)) : '',
         clockOut: r?.clockOut ? hhmm(new Date(r.clockOut)) : '',
         breakMin: m ? m.breakMin : '',
@@ -15574,10 +15622,13 @@ function AttendanceLedgerTab({ employeeAccounts, records, isDesktop }) {
         ['対象期間', period],
         ['所定労働時間', '1日8時間・休憩60分'],
         [],
-        ['日', '曜日', '始業', '終業', '休憩(分)', '労働時間', '所定外', '深夜', '備考'],
+        ['日', '曜日', '休日区分', '休暇区分', '遅早区分', '始業', '終業', '休憩(分)', '労働時間', '所定外', '深夜', '備考'],
         ...days.map((d) => [
           d.day,
           d.weekday,
+          d.holidayKind,
+          d.leaveKind,
+          d.lateEarlyKind,
           d.clockIn,
           d.clockOut,
           d.breakMin === '' ? '' : d.breakMin,
@@ -15587,10 +15638,18 @@ function AttendanceLedgerTab({ employeeAccounts, records, isDesktop }) {
           d.note,
         ]),
         [],
-        ['合計', '', '', '', '', minutesToHHMM(summary.workedMin), minutesToHHMM(summary.overtimeMin), minutesToHHMM(summary.nightMin), `出勤 ${summary.days}日`],
+        ['合計', '', '', '', '', '', '', '', minutesToHHMM(summary.workedMin), minutesToHHMM(summary.overtimeMin), minutesToHHMM(summary.nightMin), `出勤 ${summary.days}日`],
+        [],
+        ['※ 休日区分は、シフトが休みの日を「公休」、国民の祝日を「祝日」、土日を「土」「日」と書いています。'],
+        ['　 「法定休日労働」は、設定した法定休日の決め方にもとづく判定です。勤怠一覧の画面と同じ判定を使っています。'],
+        ['　 法定休日の決め方が未設定のときは、この表示は出ません。'],
+        ['※ 休暇区分の「欠勤？」は、シフトが出勤なのに打刻も休暇申請も無い日です。欠勤と決まったものではありません。'],
       ];
       const ws = XLSX.utils.aoa_to_sheet(aoa);
-      ws['!cols'] = [{ wch: 4 }, { wch: 5 }, { wch: 7 }, { wch: 7 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 8 }, { wch: 34 }];
+      ws['!cols'] = [
+        { wch: 4 }, { wch: 5 }, { wch: 11 }, { wch: 13 }, { wch: 15 },
+        { wch: 7 }, { wch: 7 }, { wch: 9 }, { wch: 9 }, { wch: 8 }, { wch: 8 }, { wch: 34 },
+      ];
       XLSX.utils.book_append_sheet(wb, ws, toSheetName(account.name, used));
     });
 
@@ -32899,6 +32958,22 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
           const found = shiftForDate(data.shiftRequests, employeeId, dateStr, data.shiftAssignments);
           return found?.confirmed ? found : null;
         })(),
+        // 休日区分・休暇区分・遅早区分（出勤簿のExcelと同じ判定を使っています）
+        kinds: (() => {
+          const found = shiftForDate(data.shiftRequests, employeeId, dateStr, data.shiftAssignments);
+          const shift = found?.confirmed ? found : null;
+          const [yy, mm, dd] = dateStr.split('-').map(Number);
+          return dayKinds({
+            weekday: new Date(yy, mm - 1, dd).getDay(),
+            holidayName: getHolidayName(dateStr),
+            shift,
+            leave: approvedLeaveOn(data.leaveRequests, employeeId, dateStr),
+            hasClockIn: Boolean(record?.clockIn),
+            scheduledWork: shift?.kind === 'ok',
+            clockInStatus: record?.clockInStatus,
+            clockOutStatus: record?.clockOutStatus,
+          });
+        })(),
         needsApproval: record?.clockInApproval === 'pending' || record?.clockOutApproval === 'pending',
         clockInStatusLabel: (record?.clockInStatus && clockInStatusLabel(record.clockInStatus, record.scheduledStartRaw)) || '',
         clockOutStatusLabel: (record?.clockOutStatus && clockOutStatusLabel(record.clockOutStatus, record.scheduledEndRaw)) || '',
@@ -33106,7 +33181,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
             <table className="w-full min-w-[880px] text-[12.5px]">
               <thead>
                 <tr className="text-left text-[10.5px] text-slate-400 border-b border-slate-100">
-                  {['日付', '出勤', '退勤', '休憩(分)', '実働', '残業', '遅刻・早退', '状態', '承認', ...(isMasterAdmin ? ['削除'] : [])].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}
+                  {['日付', '区分', '出勤', '退勤', '休憩(分)', '実働', '残業', '遅刻・早退', '状態', '承認', ...(isMasterAdmin ? ['削除'] : [])].map((h) => <th key={h} className="px-3 py-2 font-medium">{h}</th>)}
                 </tr>
               </thead>
               <tbody>
@@ -33121,6 +33196,20 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                           <div className="mt-0.5 inline-block rounded px-1.5 py-0.5 bg-rose-50 text-rose-700 text-[9.5px] font-bold">法定休日労働</div>
                         )}
                         {r.shift && <div className="mt-0.5"><ShiftBadge shift={r.shift} compact /></div>}
+                      </td>
+                      {/* 休日区分・休暇区分・遅早区分。出勤簿のExcelと同じ判定です */}
+                      <td className="px-3 py-2 align-top whitespace-nowrap">
+                        {r.kinds?.holiday && (
+                          <div className="text-[10px] text-slate-500">{r.kinds.holiday}</div>
+                        )}
+                        {r.kinds?.leave && (
+                          <div className={`text-[10px] font-bold ${r.kinds.leave === '欠勤？' ? 'text-rose-600' : 'text-emerald-700'}`}>
+                            {r.kinds.leave}
+                          </div>
+                        )}
+                        {r.kinds?.lateEarly && (
+                          <div className="text-[10px] text-amber-700">{r.kinds.lateEarly}</div>
+                        )}
                       </td>
                       <td className="px-3 py-2">
                         <TimeInputWithClear value={e.clockIn} onChange={(v) => setField('clockIn', v)} className="w-[92px] border border-slate-200 rounded px-1.5 py-1 font-mono text-[12px]" label="出勤時刻を空にする" />
