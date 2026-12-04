@@ -68,7 +68,10 @@ export function buildAddress(
   parsed: { muniCd: string; town: string } | null
 ): string | null {
   if (!parsed) return null;
-  const city = muni[parsed.muniCd] || muni[String(Number(parsed.muniCd))] || '';
+  // 国土地理院の表は政令指定都市と行政区を全角スペースで区切っています
+  // （「京都市　中京区」）。住所の書き方に合わせて詰めます。
+  const city = (muni[parsed.muniCd] || muni[String(Number(parsed.muniCd))] || '')
+    .replace(/[\s\u3000]+/g, '');
   // 町名が「－」だけで返ることがあります（町名が無い場所）。それは無いものとします
   const town = parsed.town === '－' || parsed.town === '-' ? '' : parsed.town;
   const addr = `${city}${town}`.trim();
