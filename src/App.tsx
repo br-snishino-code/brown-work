@@ -2028,6 +2028,10 @@ const rowToRecord = (row) => ({
   // 位置情報が取れなかったときに本人が選んだ理由（102番で追加）
   clockInLocationReason: row.clock_in_location_reason || null,
   clockOutLocationReason: row.clock_out_location_reason || null,
+  // 打刻場所の住所（107番で追加）。Edge Function が入れます。
+  // 町名までで、GPSの誤差のぶんずれることがあります
+  clockInAddress: row.clock_in_address || null,
+  clockOutAddress: row.clock_out_address || null,
   scheduledStart: row.scheduled_start || SCHEDULED_START,
   scheduledEnd: row.scheduled_end || SCHEDULED_END,
   // 規定時刻が実際に記録されているかどうか。上の2つは既定値で埋めてしまうため、
@@ -10708,8 +10712,11 @@ const BREAK_INPUT_CLASS = 'w-full box-border min-w-0 border border-slate-200 rou
 // 端末で位置情報を許可していない打刻は記録が空になるため、
 // 灰色のしるしにして「未取得」と分かるようにしています
 // （打刻そのものは記録されています）。
-function PunchLocationLink({ loc, what, reason = null }) {
+function PunchLocationLink({ loc, what, reason = null, address = null }) {
   const url = punchMapUrl(loc);
+  // 住所は国土地理院の逆ジオコーディングで入れたもの（町名まで）。
+  // まだ変換されていない打刻では空です（30分ごとにまとめて入ります）。
+  const addr = String(address || '').trim();
   if (!url) {
     // 位置情報が取れなかったとき、本人が理由を選んでいれば琥珀色にします。
     // 理由は文字では出さず、しるしに触れたときの説明に入れています。
@@ -10733,10 +10740,14 @@ function PunchLocationLink({ loc, what, reason = null }) {
       rel="noreferrer"
       onClick={(e) => e.stopPropagation()}
       // 指で押せるよう、見た目を変えずに当たり判定だけ広げています
-      className="inline-flex items-center p-1.5 -m-1.5 text-sky-600 hover:text-sky-700"
-      title={`${what}の場所を地図で開く（${punchLocationLabel(loc)}）`}
+      className="inline-flex items-center gap-1 p-1.5 -m-1.5 text-sky-600 hover:text-sky-700"
+      title={addr
+        ? `${what}：${addr}（出典：国土地理院）\n地図で開く（${punchLocationLabel(loc)}）\n※GPSの誤差により、隣の町名になることがあります`
+        : `${what}の場所を地図で開く（${punchLocationLabel(loc)}）`}
     >
-      <MapPin size={11} />
+      <MapPin size={11} className="shrink-0" />
+      {/* 住所は長いので、幅の狭い画面では隠します */}
+      {addr && <span className="hidden sm:inline max-w-[13rem] truncate">{addr}</span>}
     </a>
   );
 }
@@ -16042,6 +16053,7 @@ const HELP_ADMIN = [
       { q: '「欠勤に数えない」を取り消すには', a: 'もう一度同じボタンを押すと、画面の下に「取り消して、欠勤に戻す」が出ます。押すと元に戻ります。明細を発行したあとは変えられません。' },
       { q: '位置情報のアラートとは', a: '打刻時に位置情報が5回以上連続で記録されなかったスタッフを検知しています。端末の設定で位置情報が拒否されている可能性があるため、本人に確認してください。なお、位置情報が取れなかった打刻では、本人が理由を選ばないと打刻が完了しません。その理由はお知らせとして届き、勤怠一覧でも確認できます。' },
       { q: '打刻した場所を確認するには', a: '「勤怠」→「勤怠一覧」で、出勤・退勤の時刻の下に小さな青いしるしが出ます。押すとGoogleマップが別のタブで開き、その打刻がどこで行われたかを見られます。月間ページでも同じように出ます。位置情報が記録されていない打刻は、本人が選んだ理由があれば琥珀色のしるしになり、しるしに触れると理由が出ます。理由の記録がない古い打刻は灰色のしるしです。幅の狭い画面では、しるしの代わりに理由（「電波が届かない」など）が文字で出ます。' },
+      { q: '打刻場所の住所はどこまで分かりますか', a: '町名までです（例：京都府亀岡市三宅町）。番地までは出ません。パソコンの画面では「打刻場所」の欄に住所が出ます。幅の狭い画面では場所のしるしだけが出るので、しるしを押すと地図が開きます。住所は打刻してから30分ほどで入ります。GPSには10〜50mほどの誤差があるため、隣の町名になることがあります。「この住所にいた証明」としては使えません。変換には国土地理院の仕組みを使っています（出典：国土地理院）。' },
       { q: '位置情報が取れなかった打刻の理由はどこで分かりますか', a: '3つの場所で分かります。①打刻された時点でお知らせが届きます（件名は「【位置情報なしの打刻】◯◯ - 出勤」のような形です）。②「勤怠」→「勤怠一覧」で、その打刻の琥珀色のしるしに触れると理由が出ます。③幅の狭い画面の勤怠一覧では、「打刻場所」の欄に理由が文字で出ます。理由は本人が選んだもので、あとから本人が書き換えることはできません。管理者は勤怠一覧から直せます。' },
       { q: '出勤規定日数の設定はどこですか', a: '「勤怠」→「その他」→「出勤規定日数設定」で、グループ別・月別に設定します。給与計算の基礎になる日数です。' },
     ],
@@ -32420,6 +32432,9 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
       // 位置情報が取れなかったときに本人が選んだ理由
       clockInLocationReason: record?.clockInLocationReason || null,
       clockOutLocationReason: record?.clockOutLocationReason || null,
+      // 打刻場所の住所（107番で追加）
+      clockInAddress: record?.clockInAddress || null,
+      clockOutAddress: record?.clockOutAddress || null,
       breakMinutes: record ? getRecordedBreakMinutes(record, record.clockOut ? new Date(record.clockOut) : new Date()) : null,
       dateShort: formatAdminDate(dateStr).label,
       hasRecord: !!record,
@@ -32673,7 +32688,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       {/* 打刻した場所。押すと地図が開きます */}
                       {r.clockIn && (
                         <div className="mt-0.5 leading-none">
-                          <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                          <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} address={r.clockInAddress} />
                         </div>
                       )}
                     </td>
@@ -32687,7 +32702,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       {/* 打刻した場所。押すと地図が開きます */}
                       {r.clockOut && (
                         <div className="mt-0.5 leading-none">
-                          <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                          <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} address={r.clockOutAddress} />
                         </div>
                       )}
                     </td>
@@ -32771,7 +32786,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       <span className="inline-flex items-center gap-1">
                         出勤
                         {hasPunchLocation(r.clockInLocation)
-                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} address={r.clockInAddress} />
                           : <span className={r.clockInLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockInLocationReason) || '未取得'}</span>}
                       </span>
                     )}
@@ -32779,7 +32794,7 @@ function AttendanceAdminTab({ data, employeeAccounts, gpsAlerts = [], offShiftAl
                       <span className="inline-flex items-center gap-1">
                         退勤
                         {hasPunchLocation(r.clockOutLocation)
-                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} address={r.clockOutAddress} />
                           : <span className={r.clockOutLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockOutLocationReason) || '未取得'}</span>}
                       </span>
                     )}
@@ -32899,6 +32914,9 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
         // 位置情報が取れなかったときに本人が選んだ理由
         clockInLocationReason: record?.clockInLocationReason || null,
         clockOutLocationReason: record?.clockOutLocationReason || null,
+        // 打刻場所の住所（107番で追加）
+        clockInAddress: record?.clockInAddress || null,
+        clockOutAddress: record?.clockOutAddress || null,
         // 遅刻・早退の基準。打刻した瞬間に記録へ書き込まれた値です
         scheduledStart: record?.scheduledStart || '',
         scheduledEnd: record?.scheduledEnd || '',
@@ -33114,7 +33132,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                         {/* 打刻した場所。押すと地図が開きます */}
                         {r.clockIn && (
                           <div className="mt-0.5 leading-none">
-                            <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                            <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} address={r.clockInAddress} />
                           </div>
                         )}
                       </td>
@@ -33128,7 +33146,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                         {/* 打刻した場所。押すと地図が開きます */}
                         {r.clockOut && (
                           <div className="mt-0.5 leading-none">
-                            <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                            <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} address={r.clockOutAddress} />
                           </div>
                         )}
                       </td>
@@ -33216,7 +33234,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                       <span className="inline-flex items-center gap-1">
                         出勤
                         {hasPunchLocation(r.clockInLocation)
-                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} />
+                          ? <PunchLocationLink loc={r.clockInLocation} what="出勤" reason={r.clockInLocationReason} address={r.clockInAddress} />
                           : <span className={r.clockInLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockInLocationReason) || '未取得'}</span>}
                       </span>
                     )}
@@ -33224,7 +33242,7 @@ function EmployeeMonthlyPage({ data, employeeId, employeeName, initialMonth, onB
                       <span className="inline-flex items-center gap-1">
                         退勤
                         {hasPunchLocation(r.clockOutLocation)
-                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} />
+                          ? <PunchLocationLink loc={r.clockOutLocation} what="退勤" reason={r.clockOutLocationReason} address={r.clockOutAddress} />
                           : <span className={r.clockOutLocationReason ? 'text-amber-600' : 'text-slate-300'}>{locationReasonShort(r.clockOutLocationReason) || '未取得'}</span>}
                       </span>
                     )}
